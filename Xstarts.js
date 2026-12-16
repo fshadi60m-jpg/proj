@@ -13,6 +13,12 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // ==========================================
+// استدعاء لوحة التحكم وعدّاد الإحصائيات
+// ==========================================
+const Admin = require("./Admin.js");
+app.use(Admin.trackerMiddleware); // تسجيل الإحصائيات والتحكم بوضع الصيانة
+
+// ==========================================
 // 1. استدعاء ملفات الـ APIs والمشغل
 // ==========================================
 const Sadeem = require("./Sadeem.js");
@@ -25,6 +31,7 @@ const ArelimApi = require("./server.js"); // <--- ملف بوابة ARELim
 // ==========================================
 // 2. ربط الملفات بمسارات محددة (Routing)
 // ==========================================
+app.use("/admin", Admin.router); // <--- مسار لوحة تحكم الأدمن
 app.use("/sadeem", Sadeem);
 app.use("/floratv", FloraTv);
 app.use("/ytvplus", YTvPlus);
