@@ -2476,7 +2476,7 @@ router.get("/", (req, res) => {
             '<td class="ltr mono" style="font-weight:700">' + esc(b.ip) + '</td>' +
             '<td class="num"><span class="badge b-rose">' + esc(b.attempts) + ' محاولات</span></td>' +
             '<td class="num muted">' + esc(b.remainingMin) + ' دقيقة متبقية</td>' +
-            '<td><button class="btn btn-sm btn-green" onclick="unbanIp(\'' + esc(b.ip) + '\')">فك الحظر</button></td>' +
+            '<td><button class="btn btn-sm btn-green" data-ip="' + esc(b.ip) + '" onclick="unbanIp(this.dataset.ip)">فك الحظر</button></td>' +
           '</tr>'
         ).join("")
       : '<tr><td colspan="4" class="empty">لا توجد عناوين محظورة حالياً</td></tr>';
