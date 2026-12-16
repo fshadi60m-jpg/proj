@@ -56,7 +56,6 @@ let state = {
   alerts: []
 };
 
-// تحميل الإحصائيات المحفوظة
 if (fs.existsSync(STATS_FILE)) {
   try {
     const saved = JSON.parse(fs.readFileSync(STATS_FILE, "utf8"));
@@ -70,7 +69,6 @@ function saveStats() {
   } catch (e) {}
 }
 
-// حفظ تلقائي كل 60 ثانية لتخفيف الضغط على القرص
 setInterval(saveStats, 60000);
 
 function logAdminActivity(ip, action) {
@@ -99,7 +97,7 @@ function addAlert(level, msg) {
 // ==========================================
 let lastCpuInfo = os.cpus();
 let currentCpuPercent = 0;
-const metricsHistory = []; // آخر 25 قراءة للرسم البياني
+const metricsHistory = []; // آخر 25 قراءة للمعالج والذاكرة
 
 setInterval(() => {
   const cpus = os.cpus();
@@ -121,8 +119,8 @@ setInterval(() => {
   const totalMem = os.totalmem();
   const ramPct = Math.round(((totalMem - os.freemem()) / totalMem) * 100);
 
-  if (ramPct >= 90) addAlert("danger", `تحذير: استهلاك الذاكرة مرتفع جداً (${ramPct}%)`);
-  if (currentCpuPercent >= 90) addAlert("warning", `تنبيه: ضغط مرتفع على المعالج (${currentCpuPercent}%)`);
+  if (ramPct >= 90) addAlert("danger", `استهلاك الذاكرة مرتفع جداً (${ramPct}%)`);
+  if (currentCpuPercent >= 90) addAlert("warning", `ضغط مرتفع على المعالج (${currentCpuPercent}%)`);
 
   metricsHistory.push({
     time: new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
@@ -132,7 +130,7 @@ setInterval(() => {
   if (metricsHistory.length > 25) metricsHistory.shift();
 }, 2500);
 
-// تخزين مؤقت لقراءة القرص الصلب لتخفيف الضغط عن المعالج (تحديث كل 30 ثانية)
+// تخزين مؤقت لمساحة القرص الصلب لتخفيف الضغط (كل 30 ثانية)
 let cachedDisk = { totalGB: "-", freeGB: "-", percent: 0 };
 let lastDiskCheck = 0;
 
@@ -156,7 +154,7 @@ function getDiskInfo(cb) {
             percent: Math.round((used / tot) * 100)
           };
           if (cachedDisk.percent >= 92) {
-            addAlert("warning", `تنبيه: مساحة القرص الصلب ممتلئة بنسبة ${cachedDisk.percent}%`);
+            addAlert("warning", `مساحة القرص الصلب ممتلئة بنسبة ${cachedDisk.percent}%`);
           }
         }
       } catch (e) {}
@@ -199,11 +197,9 @@ function trackerMiddleware(req, res, next) {
   const hour = new Date().getHours();
   state.hourlyTraffic[hour] = (state.hourlyTraffic[hour] || 0) + 1;
 
-  // الدولة من Cloudflare
-  const country = (req.headers["cf-ipcountry"] || "غير معروف").toUpperCase();
+  const country = (req.headers["cf-ipcountry"] || "XX").toUpperCase();
   state.countries[country] = (state.countries[country] || 0) + 1;
 
-  // تصنيف الجهاز من User-Agent
   const ua = (req.headers["user-agent"] || "").toLowerCase();
   if (ua.includes("okhttp") || ua.includes("dalvik") || ua.includes("exoplayer") || ua.includes("ytv")) {
     state.devices.androidApp++;
@@ -215,7 +211,6 @@ function trackerMiddleware(req, res, next) {
     state.devices.other++;
   }
 
-  // تصنيف القسم والمسار
   const p = req.path.toLowerCase();
   if (p.startsWith("/ytvplus")) state.services.ytvplus++;
   else if (p.startsWith("/sadeem")) state.services.sadeem++;
@@ -324,49 +319,90 @@ function apiAuth(req, res, next) {
 }
 
 // ==========================================
-// 5. الواجهة الرسومية الجديدة (خفيفة، سريعة، بسيطة، بدون أي مكتبات خارجية)
+// 5. الواجهة الرسومية الجديدة كلياً — تصميم Bento زجاجي عائم (داكن / فاتح)
 // ==========================================
 router.get("/", (req, res) => {
   res.set("Content-Type", "text/html; charset=utf-8");
   res.send(`<!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="ar" dir="rtl" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Xstarts — لوحة الإدارة</title>
+  <title>Xstarts • مركز التحكم</title>
   <style>
     :root {
-      --bg: #09090b;
-      --surface: #111114;
-      --surface-2: #18181c;
-      --surface-hover: #1f1f24;
-      --border: #242429;
-      --border-strong: #32323a;
-      --text: #f4f4f5;
-      --text-2: #a1a1aa;
-      --text-3: #71717a;
-      --primary: #6366f1;
-      --primary-soft: rgba(99, 102, 241, 0.12);
-      --green: #10b981;
-      --green-soft: rgba(16, 185, 129, 0.12);
-      --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.12);
-      --rose: #f43f5e;
-      --rose-soft: rgba(244, 63, 94, 0.12);
-      --sky: #38bdf8;
-      --sky-soft: rgba(56, 189, 248, 0.12);
-      --radius: 12px;
-      --radius-sm: 8px;
+      --bg: #07080c;
+      --bg-glow-1: rgba(45, 212, 191, 0.08);
+      --bg-glow-2: rgba(99, 102, 241, 0.09);
+      --card: rgba(16, 19, 27, 0.82);
+      --card-solid: #10131b;
+      --card-2: rgba(255, 255, 255, 0.035);
+      --hover: rgba(255, 255, 255, 0.06);
+      --border: rgba(255, 255, 255, 0.075);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #f4f6fb;
+      --text-2: #9aa3b2;
+      --text-3: #646e80;
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.12);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.12);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.12);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.12);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.12);
+      --shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+      --radius: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
       --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "IBM Plex Sans Arabic", Tahoma, Arial, sans-serif;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sidebar-w: 236px;
+      --terminal-bg: #050609;
+      --terminal-text: #d7dee8;
+      --track: rgba(255, 255, 255, 0.06);
+    }
+
+    [data-theme="light"] {
+      --bg: #f3f5f9;
+      --bg-glow-1: rgba(20, 184, 166, 0.10);
+      --bg-glow-2: rgba(99, 102, 241, 0.09);
+      --card: rgba(255, 255, 255, 0.88);
+      --card-solid: #ffffff;
+      --card-2: rgba(15, 23, 42, 0.03);
+      --hover: rgba(15, 23, 42, 0.055);
+      --border: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --text: #0f172a;
+      --text-2: #475569;
+      --text-3: #64748b;
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.10);
+      --indigo: #4f46e5;
+      --indigo-soft: rgba(79, 70, 229, 0.10);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.10);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.10);
+      --shadow: 0 14px 40px rgba(15, 23, 42, 0.06);
+      --terminal-bg: #0f172a;
+      --terminal-text: #e2e8f0;
+      --track: rgba(15, 23, 42, 0.07);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg);
+      min-height: 100%;
+      background:
+        radial-gradient(900px 420px at 85% -10%, var(--bg-glow-1), transparent 65%),
+        radial-gradient(800px 420px at 15% -10%, var(--bg-glow-2), transparent 65%),
+        var(--bg);
+      background-attachment: fixed;
       color: var(--text);
       font-family: var(--font);
       font-size: 14px;
@@ -374,716 +410,857 @@ router.get("/", (req, res) => {
       -webkit-font-smoothing: antialiased;
     }
 
-    /* تمرير نظيف */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
-    ::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
 
     .num { font-variant-numeric: tabular-nums; }
     .mono { font-family: var(--mono); }
     .ltr { direction: ltr; unicode-bidi: embed; }
+    .muted { color: var(--text-3); }
 
-    /* =========================
-       شاشة تسجيل الدخول
-    ========================= */
+    /* ==========================================
+       شاشة الدخول
+    ========================================== */
     #loginView {
       min-height: 100vh;
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background:
-        radial-gradient(600px 300px at 50% 0%, rgba(99, 102, 241, 0.10), transparent 70%),
-        var(--bg);
     }
-    .login-box {
+    .login-card {
       width: 100%;
-      max-width: 360px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 32px 28px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      max-width: 390px;
+      background: var(--card);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border-strong);
+      border-radius: 26px;
+      padding: 40px 32px 32px;
+      box-shadow: var(--shadow);
+      text-align: center;
     }
-    .login-logo {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: var(--primary-soft);
-      border: 1px solid rgba(99, 102, 241, 0.28);
-      color: var(--primary);
+    .login-mark {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 20px;
+      border-radius: 18px;
+      background: linear-gradient(135deg, var(--accent), var(--indigo));
+      color: #050609;
       display: flex;
       align-items: center;
       justify-content: center;
-      margin: 0 auto 18px;
+      box-shadow: 0 12px 28px rgba(45, 212, 191, 0.25);
     }
-    .login-box h1 {
+    .login-card h1 {
       margin: 0 0 6px;
-      font-size: 19px;
-      font-weight: 600;
-      text-align: center;
-      letter-spacing: -0.01em;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
     }
-    .login-box p {
-      margin: 0 0 24px;
-      font-size: 12.5px;
-      color: var(--text-3);
-      text-align: center;
-    }
-    .field-label {
-      display: block;
-      font-size: 12px;
-      font-weight: 500;
+    .login-card .subtitle {
+      margin: 0 0 28px;
       color: var(--text-2);
-      margin-bottom: 6px;
+      font-size: 13px;
     }
     .login-input {
       width: 100%;
-      height: 42px;
-      padding: 0 14px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--bg);
+      height: 48px;
+      padding: 0 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border-strong);
+      background: var(--card-2);
       color: var(--text);
-      font-size: 16px;
+      font-size: 18px;
       text-align: center;
-      letter-spacing: 0.25em;
+      letter-spacing: 0.3em;
       outline: none;
-      transition: border-color 0.15s, box-shadow 0.15s;
+      transition: border-color 0.16s, box-shadow 0.16s;
     }
     .login-input:focus {
-      border-color: var(--primary);
-      box-shadow: 0 0 0 3px var(--primary-soft);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 4px var(--accent-soft);
     }
     .login-btn {
       width: 100%;
-      height: 42px;
+      height: 48px;
       margin-top: 14px;
       border: none;
-      border-radius: var(--radius-sm);
-      background: var(--text);
-      color: var(--bg);
+      border-radius: 14px;
+      background: linear-gradient(135deg, var(--accent), var(--indigo));
+      color: #050609;
       font-family: inherit;
-      font-size: 14px;
-      font-weight: 600;
+      font-size: 14.5px;
+      font-weight: 700;
       cursor: pointer;
-      transition: opacity 0.15s, transform 0.1s;
+      transition: transform 0.12s, filter 0.16s;
     }
-    .login-btn:hover { opacity: 0.9; }
-    .login-btn:active { transform: scale(0.99); }
+    .login-btn:hover { filter: brightness(1.06); }
+    .login-btn:active { transform: scale(0.985); }
     .login-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     #loginError {
       margin-top: 14px;
-      min-height: 18px;
+      min-height: 20px;
       font-size: 12.5px;
       color: var(--rose);
-      text-align: center;
       line-height: 1.5;
     }
-    .login-foot {
-      margin-top: 18px;
-      padding-top: 14px;
+    .login-note {
+      margin-top: 20px;
+      padding-top: 16px;
       border-top: 1px solid var(--border);
       font-size: 11.5px;
       color: var(--text-3);
-      text-align: center;
-    }
-    @keyframes shake {
-      0%, 100% { transform: translateX(0); }
-      25% { transform: translateX(-6px); }
-      75% { transform: translateX(6px); }
-    }
-    .shake { animation: shake 0.28s ease; }
-
-    /* =========================
-       هيكل اللوحة الرئيسي
-    ========================= */
-    #appView { display: none; min-height: 100vh; }
-
-    /* الشريط الجانبي */
-    .sidebar {
-      position: fixed;
-      top: 0;
-      right: 0;
-      bottom: 0;
-      width: var(--sidebar-w);
-      background: var(--surface);
-      border-left: 1px solid var(--border);
       display: flex;
-      flex-direction: column;
-      z-index: 40;
-      transition: transform 0.2s ease;
-    }
-    .brand {
-      height: 60px;
-      padding: 0 18px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      border-bottom: 1px solid var(--border);
-    }
-    .brand-icon {
-      width: 28px;
-      height: 28px;
-      border-radius: 8px;
-      background: var(--text);
-      color: var(--bg);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-    }
-    .brand-name {
-      font-size: 14.5px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-    }
-    .brand-sub {
-      font-size: 11px;
-      color: var(--text-3);
-      margin-top: -2px;
-    }
-
-    .nav {
-      flex: 1;
-      padding: 14px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      overflow-y: auto;
-    }
-    .nav-label {
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--text-3);
-      padding: 10px 10px 6px;
-      letter-spacing: 0.03em;
-    }
-    .nav-btn {
-      width: 100%;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 9px 11px;
-      border-radius: var(--radius-sm);
-      border: none;
-      background: transparent;
-      color: var(--text-2);
-      font-family: inherit;
-      font-size: 13.5px;
-      font-weight: 500;
-      cursor: pointer;
-      text-align: right;
-      transition: background 0.14s, color 0.14s;
-    }
-    .nav-btn svg { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.78; }
-    .nav-btn:hover { background: var(--surface-2); color: var(--text); }
-    .nav-btn.active {
-      background: var(--surface-2);
-      color: var(--text);
-      font-weight: 600;
-    }
-    .nav-btn.active svg { color: var(--primary); opacity: 1; }
-    .nav-badge {
-      margin-right: auto;
-      font-size: 10.5px;
-      font-weight: 600;
-      padding: 1px 6px;
-      border-radius: 99px;
-      background: var(--rose-soft);
-      color: var(--rose);
-    }
-
-    .sidebar-foot {
-      padding: 12px 10px;
-      border-top: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-
-    /* المحتوى الرئيسي */
-    .main {
-      margin-right: var(--sidebar-w);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }
-
-    /* الشريط العلوي */
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 30;
-      height: 60px;
-      padding: 0 24px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: rgba(9, 9, 11, 0.85);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      border-bottom: 1px solid var(--border);
-    }
-    .topbar-right {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      min-width: 0;
-    }
-    .menu-btn {
-      display: none;
-      width: 34px;
-      height: 34px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-    }
-    .page-title {
-      font-size: 15.5px;
-      font-weight: 600;
-      margin: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .host-tag {
-      font-size: 11.5px;
-      color: var(--text-3);
-      font-family: var(--mono);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 2px 8px;
-      border-radius: 6px;
-    }
-    .topbar-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-    }
-    .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      height: 28px;
-      padding: 0 11px;
-      border-radius: 99px;
-      font-size: 12px;
-      font-weight: 500;
-      border: 1px solid transparent;
-    }
-    .status-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-    }
-    .pill-ok {
-      background: var(--green-soft);
-      color: #34d399;
-      border-color: rgba(16, 185, 129, 0.25);
-    }
-    .pill-ok .status-dot { background: var(--green); }
-    .pill-warn {
-      background: var(--amber-soft);
-      color: #fbbf24;
-      border-color: rgba(245, 158, 11, 0.25);
-    }
-    .pill-warn .status-dot { background: var(--amber); }
-
-    .sync-chip {
-      font-size: 11.5px;
-      color: var(--text-3);
-      font-variant-numeric: tabular-nums;
-      padding: 0 6px;
-    }
-
-    /* الأزرار */
-    .btn {
-      display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
+    }
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      20% { transform: translateX(-7px); }
+      40% { transform: translateX(7px); }
+      60% { transform: translateX(-4px); }
+      80% { transform: translateX(4px); }
+    }
+    .shake { animation: shake 0.34s ease; }
+
+    /* ==========================================
+       الهيكل الرئيسي (شريط علوي عائم + محتوى عريض)
+    ========================================== */
+    #appView { display: none; }
+
+    .shell {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 18px 22px 48px;
+    }
+
+    /* الشريط العلوي العائم */
+    .navbar {
+      position: sticky;
+      top: 14px;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 8px 12px;
+      margin-bottom: 22px;
+      border-radius: 18px;
+      background: var(--card);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow);
+    }
+
+    .nav-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 6px;
+      flex-shrink: 0;
+    }
+    .logo-badge {
+      width: 34px;
       height: 34px;
-      padding: 0 12px;
-      border-radius: var(--radius-sm);
+      border-radius: 11px;
+      background: linear-gradient(135deg, var(--accent), var(--indigo));
+      color: #050609;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      line-height: 1.15;
+    }
+    .brand-status {
+      font-size: 11px;
+      color: var(--text-3);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .ping-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      position: relative;
+    }
+    .ping-dot.warn { background: var(--amber); }
+    .ping-dot::after {
+      content: "";
+      position: absolute;
+      inset: -3px;
+      border-radius: 50%;
+      border: 1.5px solid currentColor;
+      opacity: 0.45;
+      animation: ping 2s ease-out infinite;
+      color: var(--green);
+    }
+    .ping-dot.warn::after { color: var(--amber); }
+    @keyframes ping {
+      0% { transform: scale(0.7); opacity: 0.7; }
+      100% { transform: scale(1.9); opacity: 0; }
+    }
+
+    /* التبويبات العائمة في المنتصف */
+    .nav-pills {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 13px;
+      background: var(--card-2);
       border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .nav-pills::-webkit-scrollbar { display: none; }
+    .pill-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 14px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: var(--text-2);
       font-family: inherit;
-      font-size: 12.5px;
+      font-size: 13px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
-      transition: background 0.14s, border-color 0.14s, color 0.14s;
+      transition: all 0.16s ease;
     }
-    .btn svg { width: 15px; height: 15px; flex-shrink: 0; }
-    .btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
-    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
-    .btn-ghost:hover { background: var(--surface-2); color: var(--text); border-color: transparent; }
-    .btn-primary {
-      background: var(--primary);
-      border-color: var(--primary);
+    .pill-tab svg { width: 15px; height: 15px; opacity: 0.8; }
+    .pill-tab:hover { color: var(--text); }
+    .pill-tab.active {
+      background: var(--card-solid);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+    }
+    .pill-tab.active svg { color: var(--accent); opacity: 1; }
+    .tab-dot {
+      min-width: 17px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 99px;
+      background: var(--rose);
       color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      display: none;
+      align-items: center;
+      justify-content: center;
     }
-    .btn-primary:hover { background: #5558e6; border-color: #5558e6; }
-    .btn-danger {
-      background: var(--rose-soft);
-      border-color: rgba(244, 63, 94, 0.3);
-      color: #fb7185;
-    }
-    .btn-danger:hover { background: rgba(244, 63, 94, 0.2); border-color: rgba(244, 63, 94, 0.5); }
-    .btn-success {
-      background: var(--green-soft);
-      border-color: rgba(16, 185, 129, 0.3);
-      color: #34d399;
-    }
-    .btn-success:hover { background: rgba(16, 185, 129, 0.2); }
-    .btn-sm { height: 29px; padding: 0 10px; font-size: 12px; }
+    .tab-dot.show { display: inline-flex; }
 
-    /* مساحة العمل */
-    .content {
-      padding: 22px 24px 36px;
-      max-width: 1320px;
-      width: 100%;
-      margin: 0 auto;
+    /* أزرار الأدوات يمين/يسار */
+    .nav-tools {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
     }
-    .tab-panel { display: none; }
-    .tab-panel.active { display: block; animation: fadeIn 0.16s ease; }
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(3px); }
+    .icon-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text-2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .icon-btn svg { width: 16px; height: 16px; }
+    .icon-btn:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+    .icon-btn.paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); background: var(--amber-soft); }
+    .icon-btn.danger:hover { color: var(--rose); border-color: rgba(251, 113, 133, 0.4); background: var(--rose-soft); }
+
+    /* التبويبات */
+    .view { display: none; }
+    .view.active { display: block; animation: rise 0.22s ease; }
+    @keyframes rise {
+      from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: translateY(0); }
     }
 
     /* شريط التنبيه */
-    .alert-bar {
+    .alert-strip {
       display: none;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 14px;
+      padding: 12px 18px;
       margin-bottom: 18px;
-      border-radius: var(--radius-sm);
+      border-radius: 16px;
       background: var(--rose-soft);
-      border: 1px solid rgba(244, 63, 94, 0.28);
-      color: #fda4af;
-      font-size: 12.5px;
+      border: 1px solid rgba(251, 113, 133, 0.32);
+      color: var(--rose);
+      font-size: 13px;
+      font-weight: 500;
     }
-    .alert-bar.show { display: flex; }
+    .alert-strip.show { display: flex; }
 
-    /* الشبكات والبطاقات */
-    .grid { display: grid; gap: 14px; margin-bottom: 16px; }
-    .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-
+    /* البطاقات العامة */
     .card {
-      background: var(--surface);
+      background: var(--card);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 18px;
+      padding: 22px;
+      box-shadow: var(--shadow);
     }
     .card-flush { padding: 0; overflow: hidden; }
-    .card-head {
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .card-flush .card-header {
+      padding: 16px 20px;
+      margin-bottom: 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--text-3);
+    }
+
+    /* ==========================================
+       شبكات Bento المتنوعة
+    ========================================== */
+    .bento-hero {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .bento-charts {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .bento-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .bento-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    /* بطاقة البطل الرئيسية */
+    .hero-card {
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 250px;
+      background:
+        radial-gradient(420px 220px at 0% 0%, var(--accent-soft), transparent 70%),
+        var(--card);
+    }
+    .hero-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .hero-eyebrow {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .hero-number {
+      font-size: 52px;
+      font-weight: 800;
+      line-height: 1;
+      letter-spacing: -0.03em;
+      margin: 0 0 10px;
+    }
+    .hero-desc {
+      font-size: 13.5px;
+      color: var(--text-2);
+      margin: 0;
+    }
+    .hero-date {
+      font-size: 12px;
+      color: var(--text-2);
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 99px;
+      white-space: nowrap;
+    }
+    .hero-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 26px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+    .mini-stat-label {
+      font-size: 11.5px;
+      color: var(--text-3);
+      margin-bottom: 4px;
+    }
+    .mini-stat-val {
+      font-size: 19px;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+    .mini-stat-sub {
+      font-size: 11px;
+      color: var(--text-3);
+      margin-top: 2px;
+    }
+
+    /* حلقات الموارد الدائرية (SVG Rings) */
+    .rings-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin: 8px 0 18px;
+    }
+    .ring-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding: 12px 6px;
+      border-radius: var(--radius-md);
+      background: var(--card-2);
+      border: 1px solid var(--border);
+    }
+    .ring-box {
+      position: relative;
+      width: 82px;
+      height: 82px;
+      margin-bottom: 8px;
+    }
+    .ring-box svg { width: 82px; height: 82px; transform: rotate(-90deg); }
+    .ring-bg { fill: none; stroke: var(--track); stroke-width: 7; }
+    .ring-fg {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 7;
+      stroke-linecap: round;
+      transition: stroke-dashoffset 0.55s ease, stroke 0.3s ease;
+    }
+    .ring-val {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 17px;
+      font-weight: 800;
+    }
+    .ring-name { font-size: 12.5px; font-weight: 600; color: var(--text); }
+    .ring-detail { font-size: 10.5px; color: var(--text-3); margin-top: 2px; }
+
+    .health-meta {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-2);
+    }
+
+    /* الرسوم البيانية */
+    .bar-wrap {
+      display: flex;
+      align-items: flex-end;
+      gap: 5px;
+      height: 158px;
+      padding: 12px 4px 0;
+    }
+    .bar-slot {
+      flex: 1;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      align-items: center;
+      position: relative;
+    }
+    .bar-fill {
+      width: 100%;
+      border-radius: 6px 6px 3px 3px;
+      background: linear-gradient(180deg, var(--indigo), rgba(129, 140, 248, 0.35));
+      min-height: 4px;
+      transition: height 0.4s ease, filter 0.15s;
+      cursor: pointer;
+    }
+    .bar-fill.peak {
+      background: linear-gradient(180deg, var(--accent), rgba(45, 212, 191, 0.45));
+    }
+    .bar-slot:hover .bar-fill { filter: brightness(1.25); }
+    .bar-axis {
+      display: flex;
+      justify-content: space-between;
+      padding-top: 10px;
+      margin-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-3);
+      font-family: var(--mono);
+    }
+
+    .dual-svg { width: 100%; height: 158px; display: block; overflow: visible; }
+    .legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--text-2); }
+    .legend-dot { width: 8px; height: 8px; border-radius: 99px; display: inline-block; margin-left: 5px; }
+
+    /* قوائم الدول والخدمات داخل البطاقات */
+    .rank-list { display: flex; flex-direction: column; gap: 12px; }
+    .rank-item { display: flex; flex-direction: column; gap: 6px; }
+    .rank-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      margin-bottom: 12px;
-    }
-    .card-flush .card-head {
-      margin-bottom: 0;
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
-    }
-    .card-title {
-      font-size: 13.5px;
-      font-weight: 600;
-      color: var(--text);
-      margin: 0;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .card-meta {
-      font-size: 11.5px;
-      color: var(--text-3);
-    }
-
-    /* بطاقات الإحصائيات (KPI) */
-    .kpi-label {
-      font-size: 12.5px;
-      color: var(--text-2);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
-    }
-    .kpi-value {
-      font-size: 26px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      line-height: 1.15;
-      margin-bottom: 6px;
-    }
-    .kpi-sub {
-      font-size: 12px;
-      color: var(--text-3);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .kpi-sub strong { color: var(--text-2); font-weight: 600; }
-
-    /* أشرطة الموارد */
-    .meter-track {
-      height: 6px;
-      background: var(--bg);
-      border-radius: 99px;
-      overflow: hidden;
-      margin: 12px 0 8px;
-    }
-    .meter-fill {
-      height: 100%;
-      border-radius: 99px;
-      background: var(--primary);
-      transition: width 0.45s ease, background-color 0.3s ease;
-    }
-
-    /* الرسوم البيانية SVG */
-    .chart-wrap {
-      height: 155px;
-      position: relative;
-      display: flex;
-      flex-direction: column;
-      justify-content: flex-end;
-    }
-    .spark-svg {
-      width: 100%;
-      height: 125px;
-      display: block;
-      overflow: visible;
-    }
-    .bar-chart {
-      display: flex;
-      align-items: flex-end;
-      gap: 4px;
-      height: 125px;
-      padding-top: 8px;
-    }
-    .bar-col {
-      flex: 1;
-      background: var(--primary);
-      opacity: 0.72;
-      border-radius: 4px 4px 2px 2px;
-      min-height: 3px;
-      transition: height 0.35s ease, opacity 0.15s;
-      cursor: default;
-    }
-    .bar-col:hover { opacity: 1; }
-    .chart-axis {
-      display: flex;
-      justify-content: space-between;
-      font-size: 10.5px;
-      color: var(--text-3);
-      margin-top: 8px;
-      padding-top: 6px;
-      border-top: 1px solid var(--border);
-      font-family: var(--mono);
-    }
-
-    /* شريط الإجراءات السريعة */
-    .quick-strip {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
-      padding: 14px 18px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-    }
-    .quick-strip-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    /* الجداول */
-    .table-wrap { width: 100%; overflow-x: auto; }
-    .table-scroll { max-height: 410px; overflow-y: auto; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
       font-size: 13px;
     }
+    .rank-name {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+      min-width: 0;
+    }
+    .flag { font-size: 17px; line-height: 1; }
+    .rank-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      font-size: 12.5px;
+    }
+    .rank-track {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--track);
+      overflow: hidden;
+    }
+    .rank-bar {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--accent), var(--indigo));
+      transition: width 0.45s ease;
+    }
+
+    /* مخطط دونات للأجهزة */
+    .donut-layout {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    .donut-box {
+      position: relative;
+      width: 132px;
+      height: 132px;
+      flex-shrink: 0;
+      margin: 0 auto;
+    }
+    .donut-box svg { width: 132px; height: 132px; transform: rotate(-90deg); }
+    .donut-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+    .donut-center strong { font-size: 18px; line-height: 1.1; }
+    .donut-center span { font-size: 10.5px; color: var(--text-3); }
+    .donut-legend {
+      flex: 1;
+      min-width: 140px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .dl-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+    .dl-left { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
+    .dl-dot { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
+
+    /* أزرار التحكم */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 38px;
+      padding: 0 15px;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--card-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .btn:hover { background: var(--hover); transform: translateY(-1px); }
+    .btn-sm { height: 32px; padding: 0 12px; font-size: 12px; border-radius: 10px; }
+    .btn-accent {
+      background: var(--accent-soft);
+      border-color: rgba(45, 212, 191, 0.35);
+      color: var(--accent);
+    }
+    .btn-indigo {
+      background: var(--indigo-soft);
+      border-color: rgba(129, 140, 248, 0.35);
+      color: var(--indigo);
+    }
+    .btn-green {
+      background: var(--green-soft);
+      border-color: rgba(52, 211, 153, 0.35);
+      color: var(--green);
+    }
+    .btn-amber {
+      background: var(--amber-soft);
+      border-color: rgba(251, 191, 36, 0.35);
+      color: var(--amber);
+    }
+    .btn-rose {
+      background: var(--rose-soft);
+      border-color: rgba(251, 113, 133, 0.35);
+      color: var(--rose);
+    }
+    .btn.active-filter {
+      background: var(--text);
+      color: var(--bg);
+      border-color: var(--text);
+    }
+
+    .quick-actions-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    /* بطاقات عمليات PM2 */
+    .pm2-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .pm2-card {
+      padding: 18px;
+      border-radius: 16px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .pm2-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .pm2-name { font-size: 15px; font-weight: 700; }
+    .pm2-stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+    }
+    .pm2-stats span { display: block; font-size: 11px; color: var(--text-3); }
+    .pm2-stats strong { display: block; font-size: 13px; margin-top: 2px; }
+
+    /* بطاقات الأوامر بوصف واضح */
+    .cmd-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .cmd-btn {
+      text-align: right;
+      padding: 14px 16px;
+      border-radius: 15px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text);
+      font-family: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: all 0.16s ease;
+    }
+    .cmd-btn:hover { background: var(--hover); border-color: var(--border-strong); transform: translateY(-2px); }
+    .cmd-btn strong { font-size: 13.5px; display: flex; align-items: center; gap: 7px; }
+    .cmd-btn span { font-size: 11.5px; color: var(--text-3); }
+    .cmd-btn.danger strong { color: var(--rose); }
+    .cmd-btn.accent strong { color: var(--accent); }
+    .cmd-btn.green strong { color: var(--green); }
+    .cmd-btn.indigo strong { color: var(--indigo); }
+
+    /* الجداول النظيفة */
+    .table-wrap { width: 100%; overflow-x: auto; }
+    .table-scroll { max-height: 430px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th {
       text-align: right;
-      font-weight: 500;
       font-size: 11.5px;
+      font-weight: 600;
       color: var(--text-3);
-      padding: 10px 16px;
-      background: rgba(255, 255, 255, 0.015);
+      padding: 12px 18px;
+      background: var(--card-2);
       border-bottom: 1px solid var(--border);
-      white-space: nowrap;
       position: sticky;
       top: 0;
       z-index: 2;
-      backdrop-filter: blur(4px);
+      white-space: nowrap;
     }
     td {
-      padding: 10px 16px;
-      border-bottom: 1px solid rgba(36, 36, 41, 0.65);
-      color: var(--text);
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
       vertical-align: middle;
     }
     tbody tr:last-child td { border-bottom: none; }
-    tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
-    .empty-row {
-      text-align: center;
-      color: var(--text-3);
-      padding: 26px 16px;
-      font-size: 12.5px;
-    }
+    tbody tr:hover { background: var(--hover); }
+    .empty { text-align: center; padding: 30px 18px; color: var(--text-3); font-size: 13px; }
 
-    /* أشرطة النسبة داخل الجدول */
-    .pct-cell {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 110px;
-    }
-    .pct-track {
-      flex: 1;
-      height: 5px;
-      background: var(--bg);
-      border-radius: 99px;
-      overflow: hidden;
-    }
-    .pct-fill {
-      height: 100%;
-      border-radius: 99px;
-      background: var(--primary);
-    }
-    .pct-num {
-      font-size: 11.5px;
-      color: var(--text-2);
-      min-width: 40px;
-      text-align: left;
-    }
-
-    /* الوسوم (Badges) */
+    /* الشارات (Badges) */
     .badge {
       display: inline-flex;
       align-items: center;
-      padding: 2px 7px;
-      border-radius: 6px;
-      font-size: 11px;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 99px;
+      font-size: 11.5px;
       font-weight: 600;
-      font-family: var(--mono);
-      line-height: 1.5;
+      white-space: nowrap;
     }
-    .b-green { background: var(--green-soft); color: #34d399; }
-    .b-rose { background: var(--rose-soft); color: #fb7185; }
-    .b-amber { background: var(--amber-soft); color: #fbbf24; }
-    .b-sky { background: var(--sky-soft); color: #7dd3fc; }
-    .b-neutral { background: var(--surface-2); color: var(--text-2); }
+    .b-green { background: var(--green-soft); color: var(--green); }
+    .b-rose { background: var(--rose-soft); color: var(--rose); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); }
+    .b-indigo { background: var(--indigo-soft); color: var(--indigo); }
+    .b-accent { background: var(--accent-soft); color: var(--accent); }
+    .b-neutral { background: var(--card-2); color: var(--text-2); border: 1px solid var(--border); }
 
-    /* حقل البحث */
-    .input {
-      height: 34px;
-      padding: 0 12px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--bg);
+    /* حقول البحث */
+    .search {
+      height: 36px;
+      width: 260px;
+      max-width: 100%;
+      padding: 0 13px;
+      border-radius: 11px;
+      border: 1px solid var(--border-strong);
+      background: var(--card-2);
       color: var(--text);
       font-family: inherit;
       font-size: 12.5px;
       outline: none;
-      transition: border-color 0.15s;
     }
-    .input:focus { border-color: var(--primary); }
-    .search-input { width: 250px; max-width: 100%; }
+    .search:focus { border-color: var(--accent); }
 
-    /* شاشة السجلات */
-    .console {
+    /* نافذة الطرفية (macOS style) */
+    .terminal {
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--terminal-bg);
+    }
+    .term-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .term-dots { display: flex; gap: 6px; }
+    .term-dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+    pre.console {
       margin: 0;
-      padding: 14px 16px;
-      background: #060608;
-      border-top: 1px solid var(--border);
-      color: #d4d4d8;
+      padding: 16px;
+      color: var(--terminal-text);
       font-family: var(--mono);
       font-size: 12px;
-      line-height: 1.6;
+      line-height: 1.65;
       direction: ltr;
       text-align: left;
-      max-height: 400px;
+      max-height: 420px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .console-card {
-      margin-top: 14px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      overflow: hidden;
-      display: none;
-    }
-    .console-card.show { display: block; }
-    .console-head {
-      padding: 8px 14px;
-      background: var(--surface-2);
-      font-size: 11.5px;
-      color: var(--text-2);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
 
     /* شبكة معلومات النظام */
-    .kv-list {
+    .info-grid {
       display: grid;
-      grid-template-columns: 1fr;
-    }
-    .kv-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 16px;
-      padding: 11px 18px;
-      border-bottom: 1px solid rgba(36, 36, 41, 0.65);
-      font-size: 13px;
-    }
-    .kv-row:last-child { border-bottom: none; }
-    .kv-key { color: var(--text-3); flex-shrink: 0; }
-    .kv-val { color: var(--text); font-weight: 500; text-align: left; word-break: break-all; }
-
-    /* أزرار عمليات PM2 */
-    .actions-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 10px;
     }
-    .actions-grid .btn {
-      height: 40px;
-      justify-content: flex-start;
-      padding: 0 14px;
+    .info-tile {
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
     }
+    .info-tile span { display: block; font-size: 11.5px; color: var(--text-3); margin-bottom: 4px; }
+    .info-tile strong { display: block; font-size: 13.5px; word-break: break-all; }
 
-    /* إشعارات Toast */
+    /* Toast */
     #toasts {
       position: fixed;
-      bottom: 20px;
-      left: 20px;
-      z-index: 100;
+      bottom: 22px;
+      left: 22px;
+      z-index: 120;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -1091,481 +1268,671 @@ router.get("/", (req, res) => {
     }
     .toast {
       pointer-events: auto;
-      background: var(--surface-2);
+      padding: 11px 16px;
+      border-radius: 12px;
+      background: var(--card-solid);
       border: 1px solid var(--border-strong);
-      color: var(--text);
-      padding: 10px 14px;
-      border-radius: 10px;
-      font-size: 12.5px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-      animation: fadeIn 0.18s ease;
+      box-shadow: var(--shadow);
+      font-size: 13px;
+      font-weight: 500;
+      animation: rise 0.2s ease;
     }
-    .toast.ok { border-color: rgba(16, 185, 129, 0.4); color: #6ee7b7; }
-    .toast.err { border-color: rgba(244, 63, 94, 0.4); color: #fda4af; }
-
-    /* غطاء الموبايل */
-    .backdrop {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.6);
-      z-index: 35;
-    }
-    .backdrop.show { display: block; }
+    .toast.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+    .toast.err { border-color: rgba(251, 113, 133, 0.45); color: var(--rose); }
 
     /* التجاوب */
     @media (max-width: 1120px) {
-      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .bento-hero, .bento-charts { grid-template-columns: 1fr; }
+      .bento-3 { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 860px) {
-      .sidebar { transform: translateX(100%); }
-      .sidebar.open { transform: translateX(0); }
-      .main { margin-right: 0; }
-      .menu-btn { display: inline-flex; }
-      .host-tag, .sync-chip { display: none; }
-      .topbar { padding: 0 14px; }
-      .content { padding: 16px 14px 28px; }
-      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .shell { padding: 12px 12px 36px; }
+      .navbar { flex-wrap: wrap; top: 8px; padding: 10px; }
+      .nav-pills { order: 3; width: 100%; justify-content: flex-start; }
+      .bento-3, .bento-2, .info-grid { grid-template-columns: 1fr; }
+      .hero-metrics { grid-template-columns: repeat(2, 1fr); }
+      .hero-number { font-size: 40px; }
     }
-    @media (max-width: 520px) {
-      .grid-4 { grid-template-columns: 1fr; }
+    @media (max-width: 480px) {
+      .rings-grid { gap: 8px; }
+      .ring-box, .ring-box svg { width: 70px; height: 70px; }
+      .ring-val { font-size: 14.5px; }
     }
   </style>
 </head>
 <body>
 
-  <!-- ========================= 1. شاشة الدخول ========================= -->
+  <!-- ========================= شاشة الدخول ========================= -->
   <div id="loginView">
-    <div class="login-box" id="loginBox">
-      <div class="login-logo">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <div class="login-card" id="loginCard">
+      <div class="login-mark">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
           <path d="m9 12 2 2 4-4"/>
         </svg>
       </div>
-      <h1>Xstarts Control Panel</h1>
-      <p>أدخل كلمة مرور الإدارة للمتابعة</p>
-
-      <label class="field-label" for="pwdInput">كلمة المرور</label>
+      <h1>Xstarts</h1>
+      <p class="subtitle">بوابة الإدارة ومراقبة السيرفر</p>
       <input type="password" id="pwdInput" class="login-input" placeholder="•••••" autocomplete="current-password" onkeydown="if(event.key==='Enter') login()">
-      <button id="loginBtn" class="login-btn" onclick="login()">تسجيل الدخول</button>
+      <button id="loginBtn" class="login-btn" onclick="login()">دخول آمن</button>
       <div id="loginError"></div>
-      <div class="login-foot">حماية تلقائية • حظر 15 دقيقة بعد 3 محاولات خاطئة</div>
+      <div class="login-note">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>حظر تلقائي 15 دقيقة بعد 3 محاولات خاطئة</span>
+      </div>
     </div>
   </div>
 
-  <!-- ========================= 2. لوحة التحكم ========================= -->
+  <!-- ========================= لوحة التحكم ========================= -->
   <div id="appView">
-    <div class="backdrop" id="backdrop" onclick="toggleMenu(false)"></div>
+    <div class="shell">
 
-    <!-- الشريط الجانبي -->
-    <aside class="sidebar" id="sidebar">
-      <div class="brand">
-        <div class="brand-icon">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="4 17 10 11 4 5"/>
-            <line x1="12" y1="19" x2="20" y2="19"/>
-          </svg>
+      <!-- شريط تنقل عائم -->
+      <header class="navbar">
+        <div class="nav-brand">
+          <div class="logo-badge">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"/>
+              <line x1="12" y1="19" x2="20" y2="19"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">Xstarts</div>
+            <div class="brand-status">
+              <span class="ping-dot" id="liveDot"></span>
+              <span id="liveStatusText">متصل • يعمل</span>
+            </div>
+          </div>
         </div>
-        <div>
-          <div class="brand-name">Xstarts</div>
-          <div class="brand-sub">إدارة السيرفر</div>
-        </div>
-      </div>
 
-      <nav class="nav">
-        <div class="nav-label">الرئيسية</div>
-        <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview', this)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-          <span>نظرة عامة</span>
-        </button>
-        <button class="nav-btn" data-tab="analytics" onclick="switchTab('analytics', this)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-          <span>التحليلات</span>
-        </button>
-
-        <div class="nav-label">التشغيل</div>
-        <button class="nav-btn" data-tab="pm2" onclick="switchTab('pm2', this)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
-          <span>عمليات PM2</span>
-        </button>
-        <button class="nav-btn" data-tab="logs" onclick="switchTab('logs', this)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
-          <span>السجلات والطلبات</span>
-        </button>
-
-        <div class="nav-label">النظام</div>
-        <button class="nav-btn" data-tab="system" onclick="switchTab('system', this)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>النظام والأمان</span>
-          <span class="nav-badge" id="alertCountBadge" style="display:none">0</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-foot">
-        <button class="nav-btn" onclick="logoutAll()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
-          <span>إنهاء جميع الجلسات</span>
-        </button>
-        <button class="nav-btn" style="color:#fb7185" onclick="logout()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-          <span>تسجيل الخروج</span>
-        </button>
-      </div>
-    </aside>
-
-    <!-- المنطقة الرئيسية -->
-    <div class="main">
-      <header class="topbar">
-        <div class="topbar-right">
-          <button class="menu-btn" onclick="toggleMenu(true)" aria-label="القائمة">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        <nav class="nav-pills" role="tablist">
+          <button class="pill-tab active" data-tab="overview" onclick="switchTab('overview', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/></svg>
+            <span>نظرة عامة</span>
           </button>
-          <h2 class="page-title" id="pageTitle">نظرة عامة</h2>
-          <span class="host-tag" id="hdrHost">-</span>
-        </div>
+          <button class="pill-tab" data-tab="analytics" onclick="switchTab('analytics', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            <span>الزوار والدول</span>
+          </button>
+          <button class="pill-tab" data-tab="pm2" onclick="switchTab('pm2', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+            <span>السيرفر والعمليات</span>
+          </button>
+          <button class="pill-tab" data-tab="logs" onclick="switchTab('logs', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>السجلات</span>
+          </button>
+          <button class="pill-tab" data-tab="system" onclick="switchTab('system', this)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>النظام</span>
+            <span class="tab-dot" id="alertDot">0</span>
+          </button>
+        </nav>
 
-        <div class="topbar-left">
-          <span class="sync-chip" id="lastSync">--:--:--</span>
-          <button class="btn btn-ghost btn-sm" id="pauseBtn" onclick="toggleAutoRefresh()" title="إيقاف/استئناف التحديث التلقائي">إيقاف مؤقت</button>
-          <span class="status-pill pill-ok" id="hdrBadge">
-            <span class="status-dot"></span>
-            <span id="hdrBadgeText">يعمل</span>
-          </span>
+        <div class="nav-tools">
+          <button class="icon-btn" id="pauseBtn" onclick="togglePause()" title="إيقاف / استئناف التحديث التلقائي">
+            <svg id="pauseIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          </button>
+          <button class="icon-btn" onclick="fetchAll(true)" title="تحديث الآن">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+          <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="تبديل المظهر داكن / فاتح">
+            <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button class="icon-btn danger" onclick="logout()" title="تسجيل الخروج">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
         </div>
       </header>
 
-      <main class="content">
-        <!-- شريط التنبيه الذكي -->
-        <div id="alertBanner" class="alert-bar">
-          <span id="alertBannerText"></span>
-          <button class="btn btn-sm btn-ghost" style="color:#fda4af" onclick="switchTab('system', document.querySelector('[data-tab=system]'))">عرض الكل</button>
+      <!-- شريط التنبيهات الفورية -->
+      <div class="alert-strip" id="alertBanner">
+        <span id="alertBannerText"></span>
+        <button class="btn btn-sm btn-rose" onclick="switchTab('system', document.querySelector('[data-tab=system]'))">عرض التفاصيل</button>
+      </div>
+
+      <!-- =====================================================
+           التبويب 1: نظرة عامة (تصميم Bento هرمي واضح)
+      ===================================================== -->
+      <section id="tab-overview" class="view active">
+
+        <!-- الصف الأول: بطاقة البطل + حلقات صحة السيرفر -->
+        <div class="bento-hero">
+          <div class="card hero-card">
+            <div class="hero-top">
+              <div>
+                <div class="hero-eyebrow">
+                  <span>●</span>
+                  <span id="heroStateText">أداء اليوم مباشر</span>
+                </div>
+                <div class="hero-number num" id="todayCount">0</div>
+                <p class="hero-desc" id="heroSummary">جاري تحميل ملخص الأداء...</p>
+              </div>
+              <div class="hero-date" id="todayArabic">-</div>
+            </div>
+
+            <div class="hero-metrics">
+              <div>
+                <div class="mini-stat-label">إجمالي الطلبات</div>
+                <div class="mini-stat-val num" id="totalCount">0</div>
+                <div class="mini-stat-sub">نسبة النجاح <span id="successRate" style="color:var(--green);font-weight:600">100%</span></div>
+              </div>
+              <div>
+                <div class="mini-stat-label">زوار اليوم الفريدون</div>
+                <div class="mini-stat-val num" id="uniqueCount">0</div>
+                <div class="mini-stat-sub">أجهزة وعناوين مختلفة</div>
+              </div>
+              <div>
+                <div class="mini-stat-label">متوسط السرعة</div>
+                <div class="mini-stat-val num" id="respAvg">0 <span style="font-size:12px;color:var(--text-3)">ms</span></div>
+                <div class="mini-stat-sub" id="respQuality">-</div>
+              </div>
+              <div>
+                <div class="mini-stat-label">ساعة الذروة</div>
+                <div class="mini-stat-val num" id="peakHourVal">-</div>
+                <div class="mini-stat-sub" id="peakHourSub">لا توجد ذروة بعد</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- حلقات صحة السيرفر -->
+          <div class="card" style="display:flex;flex-direction:column;justify-content:space-between">
+            <div class="card-header" style="margin-bottom:8px">
+              <h3 class="card-title">صحة السيرفر</h3>
+              <span class="badge b-neutral mono ltr" id="hdrHost">-</span>
+            </div>
+
+            <div class="rings-grid">
+              <div class="ring-item">
+                <div class="ring-box">
+                  <svg viewBox="0 0 84 84">
+                    <circle class="ring-bg" cx="42" cy="42" r="35"/>
+                    <circle class="ring-fg" id="cpuRing" cx="42" cy="42" r="35" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                  </svg>
+                  <div class="ring-val num" id="cpuVal">0%</div>
+                </div>
+                <div class="ring-name">المعالج</div>
+                <div class="ring-detail" id="cpuCores">- أنوية</div>
+              </div>
+
+              <div class="ring-item">
+                <div class="ring-box">
+                  <svg viewBox="0 0 84 84">
+                    <circle class="ring-bg" cx="42" cy="42" r="35"/>
+                    <circle class="ring-fg" id="ramRing" cx="42" cy="42" r="35" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                  </svg>
+                  <div class="ring-val num" id="ramVal">0%</div>
+                </div>
+                <div class="ring-name">الذاكرة</div>
+                <div class="ring-detail num" id="ramFraction">- / - GB</div>
+              </div>
+
+              <div class="ring-item">
+                <div class="ring-box">
+                  <svg viewBox="0 0 84 84">
+                    <circle class="ring-bg" cx="42" cy="42" r="35"/>
+                    <circle class="ring-fg" id="diskRing" cx="42" cy="42" r="35" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                  </svg>
+                  <div class="ring-val num" id="diskVal">0%</div>
+                </div>
+                <div class="ring-name">القرص C</div>
+                <div class="ring-detail num" id="diskFree">متبقي - GB</div>
+              </div>
+            </div>
+
+            <div class="health-meta">
+              <span>مدة التشغيل: <strong id="appUptime" style="color:var(--text)">-</strong></span>
+              <span>Node: <strong id="nodeRssMini" style="color:var(--text)">- MB</strong></span>
+              <span class="num muted" id="lastSync">--:--:--</span>
+            </div>
+          </div>
         </div>
 
-        <!-- ==================== تبويب 1: نظرة عامة ==================== -->
-        <section id="tab-overview" class="tab-panel active">
-          <!-- KPIs -->
-          <div class="grid grid-4">
-            <div class="card">
-              <div class="kpi-label"><span>طلبات اليوم</span><span class="card-meta mono" id="todayStr">-</span></div>
-              <div class="kpi-value num" id="todayCount">0</div>
-              <div class="kpi-sub">زوار فريدون: <strong class="num" id="uniqueCount">0</strong></div>
-            </div>
-
-            <div class="card">
-              <div class="kpi-label"><span>إجمالي الطلبات</span><span class="card-meta">منذ التشغيل</span></div>
-              <div class="kpi-value num" id="totalCount">0</div>
-              <div class="kpi-sub">نسبة النجاح: <strong class="num" id="successRate" style="color:#34d399">100%</strong></div>
-            </div>
-
-            <div class="card">
-              <div class="kpi-label"><span>سرعة الاستجابة</span><span class="card-meta">المتوسط</span></div>
-              <div class="kpi-value num" id="respAvg">0 <span style="font-size:14px;font-weight:500;color:var(--text-3)">ms</span></div>
-              <div class="kpi-sub">أخطاء 4xx/5xx: <strong class="num" id="errCountSub">0</strong></div>
-            </div>
-
-            <div class="card">
-              <div class="kpi-label"><span>مدة التشغيل</span><span class="card-meta" id="sysUptime">الجهاز: -</span></div>
-              <div class="kpi-value num" id="appUptime">0س 0د</div>
-              <div class="kpi-sub">الأكثر نشاطاً: <strong class="ltr mono" id="topService">-</strong></div>
-            </div>
-          </div>
-
-          <!-- الموارد -->
-          <div class="grid grid-3">
-            <div class="card">
-              <div class="kpi-label"><span>المعالج (CPU)</span><span class="card-meta mono" id="cpuCores">- Cores</span></div>
-              <div class="kpi-value num" id="cpuVal">0%</div>
-              <div class="meter-track"><div class="meter-fill" id="cpuBar" style="width:0%"></div></div>
-              <div class="kpi-sub">متوسط الحمل: <strong class="num mono" id="cpuLoad">0.00</strong></div>
-            </div>
-
-            <div class="card">
-              <div class="kpi-label"><span>الذاكرة (RAM)</span><span class="card-meta num mono" id="ramFraction">0 / 0 GB</span></div>
-              <div class="kpi-value num" id="ramVal">0%</div>
-              <div class="meter-track"><div class="meter-fill" id="ramBar" style="width:0%"></div></div>
-              <div class="kpi-sub mono" id="nodeMem">RSS: 0 MB • Heap: 0 MB</div>
-            </div>
-
-            <div class="card">
-              <div class="kpi-label"><span>القرص (C:)</span><span class="card-meta num mono" id="diskFree">المتبقي: - GB</span></div>
-              <div class="kpi-value num" id="diskVal">0%</div>
-              <div class="meter-track"><div class="meter-fill" id="diskBar" style="width:0%"></div></div>
-              <div class="kpi-sub num" id="diskTotal">السعة الكلية: - GB</div>
-            </div>
-          </div>
-
-          <!-- الرسوم البيانية -->
-          <div class="grid grid-2">
-            <div class="card">
-              <div class="card-head">
-                <h3 class="card-title">ضغط المعالج الحي</h3>
-                <span class="card-meta">آخر 25 قراءة (CPU %)</span>
+        <!-- الصف الثاني: الرسوم البيانية -->
+        <div class="bento-charts">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">حركة الطلبات خلال اليوم</h3>
+                <div class="card-sub">يميز اللون التركوازي ساعة الذروة تلقائياً — مرر المؤشر لعرض الرقم</div>
               </div>
-              <div class="chart-wrap">
-                <svg id="cpuSpark" class="spark-svg" viewBox="0 0 400 120" preserveAspectRatio="none">
-                  <defs>
-                    <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.32"/>
-                      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
-                    </linearGradient>
-                  </defs>
-                  <line x1="0" y1="30" x2="400" y2="30" stroke="#242429" stroke-dasharray="3 3"/>
-                  <line x1="0" y1="60" x2="400" y2="60" stroke="#242429" stroke-dasharray="3 3"/>
-                  <line x1="0" y1="90" x2="400" y2="90" stroke="#242429" stroke-dasharray="3 3"/>
-                  <path id="cpuArea" fill="url(#cpuGrad)" d="M0,120 L400,120 Z"/>
-                  <path id="cpuLine" fill="none" stroke="#6366f1" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M0,120 L400,120"/>
-                </svg>
-                <div class="chart-axis">
-                  <span id="cpuStartLbl">-</span>
-                  <span>0% — 100%</span>
-                  <span id="cpuEndLbl">الآن</span>
+              <span class="badge b-accent" id="totalErrorsBadge">0 أخطاء</span>
+            </div>
+            <div class="bar-wrap" id="hourlyChart"></div>
+            <div class="bar-axis">
+              <span>12 ص</span>
+              <span>6 ص</span>
+              <span>12 م</span>
+              <span>6 م</span>
+              <span>11 م</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">استهلاك المعالج والذاكرة</h3>
+                <div class="card-sub">مراقبة حية لآخر 25 قراءة</div>
+              </div>
+              <div class="legend">
+                <span><i class="legend-dot" style="background:var(--accent)"></i>المعالج</span>
+                <span><i class="legend-dot" style="background:var(--indigo)"></i>الذاكرة</span>
+              </div>
+            </div>
+            <svg id="dualSpark" class="dual-svg" viewBox="0 0 420 150" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="gCpu" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28"/>
+                  <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="38" x2="420" y2="38" stroke="var(--border)" stroke-dasharray="4 4"/>
+              <line x1="0" y1="75" x2="420" y2="75" stroke="var(--border)" stroke-dasharray="4 4"/>
+              <line x1="0" y1="112" x2="420" y2="112" stroke="var(--border)" stroke-dasharray="4 4"/>
+              <path id="cpuArea" fill="url(#gCpu)" d="M0,150 L420,150 Z"/>
+              <path id="ramLine" fill="none" stroke="var(--indigo)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M0,150 L420,150"/>
+              <path id="cpuLine" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M0,150 L420,150"/>
+            </svg>
+            <div class="bar-axis">
+              <span id="sparkStart">-</span>
+              <span>0% — 100%</span>
+              <span id="sparkEnd">الآن</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- الصف الثالث: أبرز الدول + الأجهزة (دونات) + الخدمات والتحكم السريع -->
+        <div class="bento-3">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">أبرز الدول</h3>
+              <button class="btn btn-sm" onclick="switchTab('analytics', document.querySelector('[data-tab=analytics]'))">عرض الكل</button>
+            </div>
+            <div class="rank-list" id="topCountriesQuick"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">أنواع الأجهزة</h3>
+              <span class="card-sub">توزيع المنصات</span>
+            </div>
+            <div class="donut-layout">
+              <div class="donut-box">
+                <svg viewBox="0 0 120 120" id="deviceDonutSvg"></svg>
+                <div class="donut-center">
+                  <strong class="num" id="donutTotal">0</strong>
+                  <span>طلب</span>
                 </div>
               </div>
-            </div>
-
-            <div class="card">
-              <div class="card-head">
-                <h3 class="card-title">الطلبات حسب الساعة</h3>
-                <span class="card-meta">توزيع 24 ساعة</span>
-              </div>
-              <div class="chart-wrap">
-                <div class="bar-chart" id="hourlyChart"></div>
-                <div class="chart-axis">
-                  <span>00:00</span>
-                  <span>06:00</span>
-                  <span>12:00</span>
-                  <span>18:00</span>
-                  <span>23:00</span>
-                </div>
-              </div>
+              <div class="donut-legend" id="deviceLegendMini"></div>
             </div>
           </div>
 
-          <!-- إجراءات سريعة -->
-          <div class="quick-strip">
+          <div class="card" style="display:flex;flex-direction:column;justify-content:space-between">
             <div>
-              <div style="font-size:13px;font-weight:600">تحكم سريع</div>
-              <div style="font-size:11.5px;color:var(--text-3)">تحديث تلقائي كل 2.5 ثانية</div>
+              <div class="card-header">
+                <h3 class="card-title">أنشط الأقسام</h3>
+                <span class="card-sub">الخدمات</span>
+              </div>
+              <div class="rank-list" id="topServicesQuick"></div>
             </div>
-            <div class="quick-strip-actions">
-              <button class="btn" id="quickMaintBtn" onclick="pm2Action('toggle-maintenance')">وضع الصيانة</button>
-              <button class="btn" onclick="fetchAll(true)">تحديث الآن</button>
-              <button class="btn btn-danger" onclick="pm2Action('restart')">إعادة تشغيل السيرفر</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- ==================== تبويب 2: التحليلات ==================== -->
-        <section id="tab-analytics" class="tab-panel">
-          <div class="grid grid-2">
-            <div class="card card-flush">
-              <div class="card-head">
-                <h3 class="card-title">الزيارات حسب الدول</h3>
-                <span class="card-meta">Cloudflare GeoIP</span>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead><tr><th>الدولة</th><th>الطلبات</th><th>النسبة</th></tr></thead>
-                  <tbody id="countriesTable"></tbody>
-                </table>
-              </div>
-            </div>
-
-            <div style="display:flex;flex-direction:column;gap:16px">
-              <div class="card card-flush">
-                <div class="card-head">
-                  <h3 class="card-title">توزيع الأجهزة والمنصات</h3>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead><tr><th>النوع</th><th>الطلبات</th><th>النسبة</th></tr></thead>
-                    <tbody id="devicesTable"></tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div class="card card-flush">
-                <div class="card-head">
-                  <h3 class="card-title">استخدام الأقسام (APIs)</h3>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead><tr><th>القسم</th><th>المسار</th><th>الطلبات</th><th>النسبة</th></tr></thead>
-                    <tbody id="servicesTable"></tbody>
-                  </table>
-                </div>
-              </div>
+            <div class="quick-actions-grid">
+              <button class="btn btn-amber btn-sm" id="quickMaintBtn" onclick="pm2Action('toggle-maintenance')">وضع الصيانة</button>
+              <button class="btn btn-rose btn-sm" onclick="pm2Action('restart')">إعادة تشغيل</button>
             </div>
           </div>
+        </div>
+      </section>
 
-          <div class="card card-flush">
-            <div class="card-head">
+      <!-- =====================================================
+           التبويب 2: الزوار والدول
+      ===================================================== -->
+      <section id="tab-analytics" class="view">
+        <div class="bento-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">توزيع الزيارات حسب الدول</h3>
+                <div class="card-sub">الأسماء الكاملة بالعربية عبر Cloudflare</div>
+              </div>
+              <input type="text" id="countrySearch" class="search" style="width:190px" placeholder="ابحث عن دولة..." oninput="renderCountries()">
+            </div>
+            <div class="rank-list" id="countriesFullList" style="max-height:460px;overflow-y:auto;padding-left:4px"></div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">توزيع الأجهزة والمنصات</h3>
+                <span class="card-sub">حسب User-Agent</span>
+              </div>
+              <div class="rank-list" id="devicesFullList"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">استخدام خدمات السيرفر</h3>
+                <span class="card-sub">تفصيل جميع الأقسام</span>
+              </div>
+              <div class="rank-list" id="servicesFullList"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-flush">
+          <div class="card-header">
+            <div>
               <h3 class="card-title">أكثر المسارات طلباً</h3>
-              <span class="card-meta">أعلى 15 مساراً</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>المسار (Endpoint)</th><th>عدد الطلبات</th></tr></thead>
-                <tbody id="endpointsTable"></tbody>
-              </table>
+              <div class="card-sub">أعلى 15 رابطاً يتم الاتصال بها</div>
             </div>
           </div>
-        </section>
-
-        <!-- ==================== تبويب 3: عمليات PM2 ==================== -->
-        <section id="tab-pm2" class="tab-panel">
-          <div class="card" style="margin-bottom:16px">
-            <div class="card-head">
-              <h3 class="card-title">أوامر التحكم والتحديث</h3>
-              <span class="card-meta">تنفيذ مباشر عبر PM2</span>
-            </div>
-            <div class="actions-grid">
-              <button class="btn btn-danger" onclick="pm2Action('restart')">إعادة تشغيل (Restart)</button>
-              <button class="btn btn-primary" onclick="pm2Action('reload')">تحديث سلس (Reload)</button>
-              <button class="btn" id="pm2MaintBtn" onclick="pm2Action('toggle-maintenance')">تفعيل وضع الصيانة</button>
-              <button class="btn btn-success" onclick="pm2Action('save')">حفظ الحالة (Save)</button>
-              <button class="btn" onclick="pm2Action('flush')">مسح السجلات (Flush)</button>
-              <button class="btn" onclick="pm2Action('update')">سحب تحديث من GitHub</button>
-              <button class="btn" onclick="pm2Action('reset-stats')">تصفير الإحصائيات</button>
-            </div>
-            <div class="console-card" id="pm2OutputCard">
-              <div class="console-head">
-                <span>ناتج الأمر</span>
-                <button class="btn btn-sm btn-ghost" onclick="document.getElementById('pm2OutputCard').classList.remove('show')">إخفاء</button>
-              </div>
-              <pre id="pm2Output" class="console"></pre>
-            </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>المسار</th><th>الخدمة</th><th>عدد الطلبات</th><th>النسبة</th></tr></thead>
+              <tbody id="endpointsTable"></tbody>
+            </table>
           </div>
+        </div>
+      </section>
 
-          <div class="card card-flush">
-            <div class="card-head">
+      <!-- =====================================================
+           التبويب 3: السيرفر والعمليات (PM2)
+      ===================================================== -->
+      <section id="tab-pm2" class="view">
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-header">
+            <div>
               <h3 class="card-title">العمليات النشطة</h3>
-              <span class="card-meta num" id="pm2Count">0</span>
+              <div class="card-sub">مراقبة مباشرة لجميع خدمات PM2</div>
             </div>
-            <div class="table-wrap">
+            <span class="badge b-accent" id="pm2CountBadge">0 عمليات</span>
+          </div>
+          <div class="pm2-grid" id="pm2Cards"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">لوحة الأوامر السريعة</h3>
+              <div class="card-sub">كل زر يوضح تأثيره مباشرةً قبل التنفيذ</div>
+            </div>
+          </div>
+          <div class="cmd-grid">
+            <button class="cmd-btn danger" onclick="pm2Action('restart')">
+              <strong>↻ إعادة تشغيل السيرفر</strong>
+              <span>يعيد تشغيل الخدمة فوراً عبر PM2</span>
+            </button>
+            <button class="cmd-btn indigo" onclick="pm2Action('reload')">
+              <strong>⟳ تحديث سلس (Reload)</strong>
+              <span>إعادة تحميل بدون قطع الاتصالات</span>
+            </button>
+            <button class="cmd-btn" id="pm2MaintCard" onclick="pm2Action('toggle-maintenance')">
+              <strong>⏸ تفعيل وضع الصيانة</strong>
+              <span>يوقف استقبال الطلبات مؤقتاً برمز 503</span>
+            </button>
+            <button class="cmd-btn green" onclick="pm2Action('save')">
+              <strong>✓ حفظ حالة العمليات</strong>
+              <span>تثبيت قائمة PM2 عند إعادة تشغيل الجهاز</span>
+            </button>
+            <button class="cmd-btn" onclick="pm2Action('flush')">
+              <strong>⌫ تنظيف السجلات القديمة</strong>
+              <span>مسح ملفات stdout و stderr لتوفير مساحة</span>
+            </button>
+            <button class="cmd-btn accent" onclick="pm2Action('update')">
+              <strong>↓ سحب آخر تحديث من GitHub</strong>
+              <span>تنزيل واستبدال ملفات المشروع من المستودع</span>
+            </button>
+            <button class="cmd-btn danger" onclick="pm2Action('reset-stats')">
+              <strong>✕ تصفير الإحصائيات</strong>
+              <span>يعيد جميع عدادات الطلبات والدول إلى الصفر</span>
+            </button>
+          </div>
+
+          <div class="terminal" id="pm2OutputWrap" style="margin-top:16px;display:none">
+            <div class="term-bar">
+              <div class="term-dots"><i style="background:#f87171"></i><i style="background:#fbbf24"></i><i style="background:#34d399"></i></div>
+              <span style="font-size:12px;color:#94a3b8" class="mono">ناتج التنفيذ</span>
+              <button class="btn btn-sm" style="height:26px;font-size:11px" onclick="document.getElementById('pm2OutputWrap').style.display='none'">إخفاء</button>
+            </div>
+            <pre class="console" id="pm2Output"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- =====================================================
+           التبويب 4: السجلات والطلبات
+      ===================================================== -->
+      <section id="tab-logs" class="view">
+        <div class="card card-flush" style="margin-bottom:16px">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">الطلبات المباشرة</h3>
+              <div class="card-sub">آخر 50 طلباً وصلت إلى السيرفر</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-sm active-filter" data-lf="all" onclick="setLogFilter('all', this)">الكل</button>
+              <button class="btn btn-sm" data-lf="ok" onclick="setLogFilter('ok', this)">نجاح</button>
+              <button class="btn btn-sm" data-lf="err" onclick="setLogFilter('err', this)">أخطاء</button>
+              <input type="text" id="reqFilter" class="search" placeholder="ابحث بالمسار، الدولة، أو IP..." oninput="renderReqLogs()">
+            </div>
+          </div>
+          <div class="table-wrap table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>الوقت</th>
+                  <th>الطريقة</th>
+                  <th>المسار</th>
+                  <th>الحالة</th>
+                  <th>السرعة</th>
+                  <th>الدولة</th>
+                  <th>العنوان (IP)</th>
+                </tr>
+              </thead>
+              <tbody id="reqLogsTable"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="terminal">
+          <div class="term-bar" style="flex-wrap:wrap;gap:10px">
+            <div style="display:flex;align-items:center;gap:10px">
+              <div class="term-dots"><i style="background:#f87171"></i><i style="background:#fbbf24"></i><i style="background:#34d399"></i></div>
+              <span style="font-size:12.5px;color:#cbd5e1;font-weight:600">سجلات PM2 المباشرة</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="loadServerLogs('out', 100)">التشغيل (100)</button>
+              <button class="btn btn-sm btn-rose" onclick="loadServerLogs('err', 100)">الأخطاء (100)</button>
+              <button class="btn btn-sm btn-rose" onclick="loadServerLogs('err', 500)">الأخطاء (500)</button>
+              <button class="btn btn-sm" onclick="copyLog()">نسخ</button>
+              <button class="btn btn-sm" onclick="downloadLog()">تنزيل</button>
+            </div>
+          </div>
+          <pre class="console" id="serverLogBox">اختر نوع السجل من الأعلى لعرض آخر الأسطر.</pre>
+        </div>
+      </section>
+
+      <!-- =====================================================
+           التبويب 5: النظام والأمان والنسخ الاحتياطي
+      ===================================================== -->
+      <section id="tab-system" class="view">
+        <div class="bento-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">هوية السيرفر والبيئة</h3>
+                <div class="card-sub">مواصفات النظام والشبكة المحلية</div>
+              </div>
+              <button class="btn btn-sm btn-rose" onclick="logoutAll()">إنهاء كل الجلسات</button>
+            </div>
+            <div class="info-grid" id="sysInfoGrid"></div>
+          </div>
+
+          <div class="card card-flush">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">النسخ الاحتياطية</h3>
+                <div class="card-sub">لقطات محفوظة لملف الإحصائيات</div>
+              </div>
+              <button class="btn btn-sm btn-green" onclick="createBackup()">+ إنشاء نسخة الآن</button>
+            </div>
+            <div class="table-wrap table-scroll" style="max-height:290px">
               <table>
-                <thead>
-                  <tr>
-                    <th>الاسم</th>
-                    <th>PID</th>
-                    <th>الحالة</th>
-                    <th>المعالج</th>
-                    <th>الذاكرة</th>
-                    <th>مدة التشغيل</th>
-                    <th>إعادة تشغيل</th>
-                  </tr>
-                </thead>
-                <tbody id="pm2Table"></tbody>
+                <thead><tr><th>الملف</th><th>الحجم</th><th>التاريخ</th><th></th></tr></thead>
+                <tbody id="backupsTable"></tbody>
               </table>
             </div>
           </div>
-        </section>
+        </div>
 
-        <!-- ==================== تبويب 4: السجلات والطلبات ==================== -->
-        <section id="tab-logs" class="tab-panel">
-          <div class="card card-flush" style="margin-bottom:16px">
-            <div class="card-head" style="flex-wrap:wrap">
-              <h3 class="card-title">الطلبات المباشرة <span class="card-meta" style="font-weight:400">(آخر 50)</span></h3>
-              <input type="text" id="reqFilter" class="input search-input" placeholder="بحث بالمسار، IP، أو الدولة..." oninput="renderReqLogs()">
+        <div class="bento-2">
+          <div class="card card-flush">
+            <div class="card-header">
+              <h3 class="card-title">التنبيهات الذكية</h3>
+              <span class="card-sub">آخر 20 تنبيهاً</span>
             </div>
-            <div class="table-wrap table-scroll">
+            <div class="table-wrap table-scroll" style="max-height:310px">
               <table>
-                <thead>
-                  <tr><th>الوقت</th><th>النوع</th><th>المسار</th><th>الحالة</th><th>السرعة</th><th>الدولة</th><th>IP</th></tr>
-                </thead>
-                <tbody id="reqLogsTable"></tbody>
+                <thead><tr><th>الوقت</th><th>النوع</th><th>التفاصيل</th></tr></thead>
+                <tbody id="alertsTable"></tbody>
               </table>
             </div>
           </div>
 
           <div class="card card-flush">
-            <div class="card-head" style="flex-wrap:wrap">
-              <h3 class="card-title">سجلات السيرفر (PM2 Logs)</h3>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button class="btn btn-sm" onclick="loadServerLogs('out', 100)">التشغيل (100)</button>
-                <button class="btn btn-sm btn-danger" onclick="loadServerLogs('err', 100)">الأخطاء (100)</button>
-                <button class="btn btn-sm btn-danger" onclick="loadServerLogs('err', 500)">الأخطاء (500)</button>
-                <button class="btn btn-sm" onclick="copyLog()">نسخ</button>
-                <button class="btn btn-sm" onclick="downloadLog()">تنزيل</button>
-              </div>
+            <div class="card-header">
+              <h3 class="card-title">سجل النشاط الإداري</h3>
+              <span class="card-sub">حماية وتدقيق</span>
             </div>
-            <pre id="serverLogBox" class="console">اختر نوع السجل من الأزرار أعلاه لعرضه.</pre>
-          </div>
-        </section>
-
-        <!-- ==================== تبويب 5: النظام والأمان ==================== -->
-        <section id="tab-system" class="tab-panel">
-          <div class="grid grid-2">
-            <div class="card card-flush">
-              <div class="card-head">
-                <h3 class="card-title">معلومات النظام والشبكة</h3>
-              </div>
-              <div class="kv-list" id="sysInfoTable"></div>
-            </div>
-
-            <div class="card card-flush">
-              <div class="card-head">
-                <h3 class="card-title">النسخ الاحتياطية</h3>
-                <button class="btn btn-sm btn-success" onclick="createBackup()">إنشاء نسخة</button>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead><tr><th>الملف</th><th>الحجم</th><th>التاريخ</th><th></th></tr></thead>
-                  <tbody id="backupsTable"></tbody>
-                </table>
-              </div>
+            <div class="table-wrap table-scroll" style="max-height:310px">
+              <table>
+                <thead><tr><th>الوقت</th><th>العنوان (IP)</th><th>الإجراء</th></tr></thead>
+                <tbody id="auditTable"></tbody>
+              </table>
             </div>
           </div>
+        </div>
+      </section>
 
-          <div class="grid grid-2">
-            <div class="card card-flush">
-              <div class="card-head">
-                <h3 class="card-title">التنبيهات</h3>
-              </div>
-              <div class="table-wrap table-scroll" style="max-height:300px">
-                <table>
-                  <thead><tr><th>الوقت</th><th>الرسالة</th></tr></thead>
-                  <tbody id="alertsTable"></tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="card card-flush">
-              <div class="card-head">
-                <h3 class="card-title">سجل النشاط الإداري</h3>
-              </div>
-              <div class="table-wrap table-scroll" style="max-height:300px">
-                <table>
-                  <thead><tr><th>الوقت</th><th>IP</th><th>الإجراء</th></tr></thead>
-                  <tbody id="auditTable"></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
     </div>
   </div>
 
   <div id="toasts"></div>
 
 <script>
-  const TAB_TITLES = {
-    overview: "نظرة عامة",
-    analytics: "التحليلات",
-    pm2: "عمليات PM2",
-    logs: "السجلات والطلبات",
-    system: "النظام والأمان"
+  // ==========================================
+  // أدوات العرض البشري الواضح (الدول بالعربي، الحالات، الخدمات)
+  // ==========================================
+  const REGION_NAMES = (function() {
+    try { return new Intl.DisplayNames(["ar"], { type: "region" }); } catch (e) { return null; }
+  })();
+
+  const COUNTRY_FALLBACK = {
+    TR: "تركيا", SA: "السعودية", EG: "مصر", SY: "سوريا", IQ: "العراق",
+    JO: "الأردن", LB: "لبنان", PS: "فلسطين", AE: "الإمارات", KW: "الكويت",
+    QA: "قطر", BH: "البحرين", OM: "عُمان", YE: "اليمن", MA: "المغرب",
+    DZ: "الجزائر", TN: "تونس", LY: "ليبيا", SD: "السودان", US: "الولايات المتحدة",
+    GB: "المملكة المتحدة", DE: "ألمانيا", FR: "فرنسا", NL: "هولندا", SE: "السويد",
+    CA: "كندا", RU: "روسيا", IN: "الهند", CN: "الصين", JP: "اليابان"
   };
 
-  let token = sessionStorage.getItem("xstarts_token") || "";
-  let timer = null;
-  let paused = false;
-  let cachedData = null;
+  function countryFlag(code) {
+    const c = String(code || "").trim().toUpperCase();
+    if (c === "T1") return "🧅";
+    if (!/^[A-Z]{2}$/.test(c) || c === "XX") return "🌐";
+    return String.fromCodePoint(127397 + c.charCodeAt(0), 127397 + c.charCodeAt(1));
+  }
 
-  if (token) startDashboard();
+  function countryArabicName(code) {
+    const c = String(code || "").trim().toUpperCase();
+    if (!c || c === "XX" || c === "غير معروف" || c === "UNKNOWN") return "غير معروف";
+    if (c === "T1") return "شبكة Tor";
+    if (REGION_NAMES) {
+      try {
+        const name = REGION_NAMES.of(c);
+        if (name && name !== c) return name;
+      } catch (e) {}
+    }
+    return COUNTRY_FALLBACK[c] || c;
+  }
+
+  function statusInfo(code) {
+    const n = Number(code) || 0;
+    const map = {
+      200: ["b-green", "نجاح"],
+      201: ["b-green", "تم الإنشاء"],
+      204: ["b-green", "لا محتوى"],
+      301: ["b-indigo", "تحويل دائم"],
+      302: ["b-indigo", "تحويل"],
+      304: ["b-indigo", "مخزّن مؤقتاً"],
+      400: ["b-amber", "طلب غير صالح"],
+      401: ["b-amber", "غير مصرح"],
+      403: ["b-amber", "محظور"],
+      404: ["b-amber", "غير موجود"],
+      429: ["b-rose", "طلبات كثيرة"],
+      500: ["b-rose", "خطأ داخلي"],
+      502: ["b-rose", "بوابة خاطئة"],
+      503: ["b-rose", "صيانة"]
+    };
+    if (map[n]) return map[n];
+    if (n >= 500) return ["b-rose", "خطأ خادم"];
+    if (n >= 400) return ["b-amber", "خطأ عميل"];
+    if (n >= 300) return ["b-indigo", "إعادة توجيه"];
+    return ["b-green", "نجاح"];
+  }
+
+  function pm2StatusAr(s) {
+    const map = {
+      online: ["b-green", "يعمل"],
+      stopped: ["b-rose", "متوقف"],
+      stopping: ["b-amber", "يتوقف"],
+      launching: ["b-indigo", "يبدأ"],
+      errored: ["b-rose", "خطأ"],
+      "waiting restart": ["b-amber", "انتظار إعادة"]
+    };
+    return map[s] || ["b-neutral", s || "غير معروف"];
+  }
+
+  function formatHourAr(h) {
+    if (h === 0) return "12:00 ص";
+    if (h === 12) return "12:00 م";
+    return h < 12 ? h + ":00 ص" : (h - 12) + ":00 م";
+  }
+
+  function speedLabel(ms) {
+    if (ms === 0) return "لا توجد بيانات";
+    if (ms < 60) return "سريع جداً";
+    if (ms < 180) return "ممتاز";
+    if (ms < 450) return "مقبول";
+    return "بطيء نسبياً";
+  }
+
+  function detectServiceFromPath(p) {
+    const low = String(p || "").toLowerCase();
+    if (low.startsWith("/ytvplus")) return "YTv Plus";
+    if (low.startsWith("/sadeem")) return "Sadeem TV";
+    if (low.startsWith("/floratv")) return "Flora TV";
+    if (low.startsWith("/youtube")) return "YouTube";
+    if (low.startsWith("/web")) return "Web API";
+    if (low.startsWith("/arelim")) return "ARELim";
+    return "عام";
+  }
+
+  const SERVICE_META = {
+    ytvplus: { label: "YTv Plus", desc: "بث وتطبيق YTv", color: "#2dd4bf" },
+    sadeem:  { label: "Sadeem TV", desc: "خدمة قنوات سديم", color: "#818cf8" },
+    floratv: { label: "Flora TV", desc: "خدمة فلورا", color: "#34d399" },
+    youtube: { label: "YouTube", desc: "بروكسي يوتيوب", color: "#fb7185" },
+    web:     { label: "Web API", desc: "واجهات الويب", color: "#38bdf8" },
+    arelim:  { label: "ARELim", desc: "خدمة أريليم", color: "#fbbf24" },
+    other:   { label: "أخرى", desc: "مسارات عامة", color: "#64748b" }
+  };
+
+  function ringColor(pct) {
+    if (pct >= 90) return "var(--rose)";
+    if (pct >= 72) return "var(--amber)";
+    return "var(--accent)";
+  }
 
   function esc(val) {
     return String(val ?? "")
@@ -1574,6 +1941,34 @@ router.get("/", (req, res) => {
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  // ==========================================
+  // الحالة العامة والتحكم
+  // ==========================================
+  let token = sessionStorage.getItem("xstarts_token") || "";
+  let timer = null;
+  let paused = false;
+  let cachedData = null;
+  let reqStatusFilter = "all";
+
+  // استرجاع المظهر
+  const savedTheme = localStorage.getItem("xstarts_theme") || "dark";
+  applyTheme(savedTheme);
+
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    localStorage.setItem("xstarts_theme", t);
+    const icon = document.getElementById("themeIcon");
+    if (!icon) return;
+    icon.innerHTML = t === "light"
+      ? '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>'
+      : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>';
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(cur === "dark" ? "light" : "dark");
   }
 
   function toast(msg, type = "ok") {
@@ -1589,24 +1984,14 @@ router.get("/", (req, res) => {
     }, 3000);
   }
 
-  function meterColor(pct) {
-    if (pct >= 90) return "var(--rose)";
-    if (pct >= 70) return "var(--amber)";
-    return "var(--primary)";
-  }
-
-  function toggleMenu(open) {
-    document.getElementById("sidebar").classList.toggle("open", open);
-    document.getElementById("backdrop").classList.toggle("show", open);
-  }
+  if (token) startDashboard();
 
   async function login() {
-    const input = document.getElementById("pwdInput");
+    const pwd = document.getElementById("pwdInput").value;
+    if (!pwd) return;
     const btn = document.getElementById("loginBtn");
     const errEl = document.getElementById("loginError");
-    const box = document.getElementById("loginBox");
-    const pwd = input.value;
-    if (!pwd) return;
+    const card = document.getElementById("loginCard");
 
     btn.disabled = true;
     btn.textContent = "جاري التحقق...";
@@ -1620,10 +2005,10 @@ router.get("/", (req, res) => {
       });
       const data = await res.json();
       if (!res.ok) {
-        errEl.textContent = data.message || "فشل تسجيل الدخول";
-        box.classList.remove("shake");
-        void box.offsetWidth;
-        box.classList.add("shake");
+        errEl.textContent = data.message || "كلمة المرور غير صحيحة";
+        card.classList.remove("shake");
+        void card.offsetWidth;
+        card.classList.add("shake");
         return;
       }
       token = data.token;
@@ -1633,7 +2018,7 @@ router.get("/", (req, res) => {
       errEl.textContent = "تعذر الاتصال بالسيرفر";
     } finally {
       btn.disabled = false;
-      btn.textContent = "تسجيل الدخول";
+      btn.textContent = "دخول آمن";
     }
   }
 
@@ -1645,31 +2030,35 @@ router.get("/", (req, res) => {
     document.getElementById("appView").style.display = "none";
     document.getElementById("loginView").style.display = "flex";
     document.getElementById("pwdInput").value = "";
-    toggleMenu(false);
   }
 
   async function logoutAll() {
-    if (!confirm("هل تريد إنهاء جميع جلسات الإدارة المفتوحة؟")) return;
+    if (!confirm("هل تريد إنهاء جميع جلسات الإدارة النشطة؟")) return;
     try {
       await fetch("/admin/api/logout-all", { method: "POST", headers: { "x-admin-token": token } });
       logout();
     } catch (e) {
-      toast("فشل إنهاء الجلسات", "err");
+      toast("تعذر إنهاء الجلسات", "err");
     }
   }
 
   function switchTab(name, btn) {
-    document.querySelectorAll(".tab-panel").forEach(el => el.classList.remove("active"));
-    document.querySelectorAll(".nav-btn[data-tab]").forEach(el => el.classList.remove("active"));
+    document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+    document.querySelectorAll(".pill-tab").forEach(t => t.classList.remove("active"));
     document.getElementById("tab-" + name).classList.add("active");
     if (btn) btn.classList.add("active");
-    document.getElementById("pageTitle").textContent = TAB_TITLES[name] || "لوحة الإدارة";
-    toggleMenu(false);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  function toggleAutoRefresh() {
+  function togglePause() {
     paused = !paused;
-    document.getElementById("pauseBtn").textContent = paused ? "استئناف" : "إيقاف مؤقت";
+    const btn = document.getElementById("pauseBtn");
+    const icon = document.getElementById("pauseIcon");
+    btn.classList.toggle("paused", paused);
+    icon.innerHTML = paused
+      ? '<polygon points="6 4 20 12 6 20 6 4"/>'
+      : '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>';
+    toast(paused ? "تم إيقاف التحديث التلقائي مؤقتاً" : "تم استئناف التحديث التلقائي");
     if (!paused) fetchAll();
   }
 
@@ -1678,9 +2067,7 @@ router.get("/", (req, res) => {
     document.getElementById("appView").style.display = "block";
     fetchAll();
     if (timer) clearInterval(timer);
-    timer = setInterval(() => {
-      if (!paused) fetchAll();
-    }, 2500);
+    timer = setInterval(() => { if (!paused) fetchAll(); }, 2500);
   }
 
   async function fetchAll(manual = false) {
@@ -1700,243 +2087,400 @@ router.get("/", (req, res) => {
     } catch (e) {}
   }
 
-  function renderSpark(history) {
-    if (!history || history.length < 2) return;
-    const w = 400;
-    const h = 120;
-    const step = w / (history.length - 1);
-    const pts = history.map((item, i) => {
-      const x = (i * step).toFixed(1);
-      const y = (h - (Math.min(100, Math.max(0, item.cpu)) / 100) * (h - 6) - 3).toFixed(1);
-      return x + "," + y;
-    });
-    const lineD = "M" + pts.join(" L");
-    const areaD = lineD + " L" + w + "," + h + " L0," + h + " Z";
-    document.getElementById("cpuLine").setAttribute("d", lineD);
-    document.getElementById("cpuArea").setAttribute("d", areaD);
-    document.getElementById("cpuStartLbl").textContent = history[0].time || "-";
-    document.getElementById("cpuEndLbl").textContent = history[history.length - 1].time || "الآن";
+  // ==========================================
+  // تحديث الحلقات والرسوم البيانية
+  // ==========================================
+  function setRing(id, pct) {
+    const circ = 219.91;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const el = document.getElementById(id);
+    el.style.strokeDashoffset = String(circ - (clamped / 100) * circ);
+    el.style.stroke = ringColor(clamped);
   }
 
+  function renderDualSpark(history) {
+    if (!history || history.length < 2) return;
+    const w = 420, h = 150;
+    const step = w / (history.length - 1);
+    const makePts = key => history.map((it, i) => {
+      const x = (i * step).toFixed(1);
+      const val = Math.max(0, Math.min(100, Number(it[key]) || 0));
+      const y = (h - (val / 100) * (h - 10) - 5).toFixed(1);
+      return x + "," + y;
+    });
+    const cpuPts = makePts("cpu");
+    const ramPts = makePts("ram");
+    const cpuD = "M" + cpuPts.join(" L");
+    document.getElementById("cpuLine").setAttribute("d", cpuD);
+    document.getElementById("cpuArea").setAttribute("d", cpuD + " L" + w + "," + h + " L0," + h + " Z");
+    document.getElementById("ramLine").setAttribute("d", "M" + ramPts.join(" L"));
+    document.getElementById("sparkStart").textContent = history[0].time || "-";
+    document.getElementById("sparkEnd").textContent = history[history.length - 1].time || "الآن";
+  }
+
+  function renderDeviceDonut(devices, total) {
+    const items = [
+      { label: "تطبيق أندرويد وتلفاز", count: devices.androidApp || 0, color: "#2dd4bf" },
+      { label: "متصفح جوال", count: devices.mobileWeb || 0, color: "#818cf8" },
+      { label: "حاسوب مكتبي", count: devices.desktop || 0, color: "#38bdf8" },
+      { label: "أخرى / بوتات", count: devices.other || 0, color: "#64748b" }
+    ];
+    const sum = total > 0 ? total : 1;
+    const circ = 2 * Math.PI * 46;
+    let offset = 0;
+    const svg = document.getElementById("deviceDonutSvg");
+
+    if (total <= 0) {
+      svg.innerHTML = '<circle cx="60" cy="60" r="46" fill="none" stroke="var(--track)" stroke-width="14"/>';
+    } else {
+      svg.innerHTML = items.map(it => {
+        const len = (it.count / sum) * circ;
+        const dash = len.toFixed(2) + " " + (circ - len).toFixed(2);
+        const html = '<circle cx="60" cy="60" r="46" fill="none" stroke="' + it.color + '" stroke-width="14" stroke-dasharray="' + dash + '" stroke-dashoffset="' + (-offset).toFixed(2) + '"/>';
+        offset += len;
+        return html;
+      }).join("");
+    }
+
+    document.getElementById("donutTotal").textContent = total.toLocaleString();
+    document.getElementById("deviceLegendMini").innerHTML = items.map(it => {
+      const pct = total > 0 ? ((it.count / sum) * 100).toFixed(1) : "0.0";
+      return '<div class="dl-row">' +
+        '<span class="dl-left"><i class="dl-dot" style="background:' + it.color + '"></i>' + it.label + '</span>' +
+        '<strong class="num">' + pct + '%</strong>' +
+      '</div>';
+    }).join("");
+  }
+
+  function renderRankBars(items, emptyText) {
+    if (!items.length) return '<div class="empty">' + emptyText + '</div>';
+    return items.map(it =>
+      '<div class="rank-item">' +
+        '<div class="rank-top">' +
+          '<div class="rank-name">' + (it.icon || "") + '<span>' + esc(it.label) + '</span>' + (it.sub ? '<span class="muted" style="font-size:11px">' + esc(it.sub) + '</span>' : '') + '</div>' +
+          '<div class="rank-right num"><strong>' + Number(it.count).toLocaleString() + '</strong><span class="muted">' + it.pct + '%</span></div>' +
+        '</div>' +
+        '<div class="rank-track"><div class="rank-bar" style="width:' + Math.max(2, Number(it.pct)) + '%' + (it.color ? ';background:' + it.color : '') + '"></div></div>' +
+      '</div>'
+    ).join("");
+  }
+
+  // ==========================================
+  // عرض الدول (قابلة للبحث)
+  // ==========================================
+  function renderCountries() {
+    if (!cachedData) return;
+    const total = cachedData.stats.totalRequests || 1;
+    const q = (document.getElementById("countrySearch").value || "").trim().toLowerCase();
+    const list = Object.entries(cachedData.stats.countries || {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([code, count]) => ({
+        code,
+        name: countryArabicName(code),
+        flag: countryFlag(code),
+        count,
+        pct: ((count / total) * 100).toFixed(1)
+      }))
+      .filter(it => !q || it.name.toLowerCase().includes(q) || it.code.toLowerCase().includes(q));
+
+    document.getElementById("countriesFullList").innerHTML = renderRankBars(
+      list.map(it => ({
+        icon: '<span class="flag">' + it.flag + '</span>',
+        label: it.name,
+        sub: it.code !== "XX" && it.code !== "غير معروف" ? "(" + it.code + ")" : "",
+        count: it.count,
+        pct: it.pct
+      })),
+      "لا توجد زيارات دولية مطابقة بعد"
+    );
+  }
+
+  // ==========================================
+  // العرض الرئيسي الشامل
+  // ==========================================
   function renderAll(d) {
-    document.getElementById("lastSync").textContent = new Date().toLocaleTimeString("en-GB");
+    document.getElementById("lastSync").textContent = "تحديث " + new Date().toLocaleTimeString("en-GB");
     document.getElementById("hdrHost").textContent = d.sys.hostname;
+
+    // التاريخ العربي الواضح
+    try {
+      document.getElementById("todayArabic").textContent =
+        new Date().toLocaleDateString("ar-EG", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    } catch (e) {
+      document.getElementById("todayArabic").textContent = d.stats.todayDate;
+    }
+
+    // حالة السيرفر والصيانة
+    const liveDot = document.getElementById("liveDot");
+    const liveText = document.getElementById("liveStatusText");
+    const quickMaint = document.getElementById("quickMaintBtn");
+    const pm2Maint = document.getElementById("pm2MaintCard");
+    if (d.stats.maintenanceMode) {
+      liveDot.classList.add("warn");
+      liveText.textContent = "وضع الصيانة نشط";
+      document.getElementById("heroStateText").textContent = "الخدمة متوقفة مؤقتاً للصيانة";
+      quickMaint.textContent = "إنهاء الصيانة";
+      quickMaint.className = "btn btn-green btn-sm";
+      pm2Maint.innerHTML = "<strong>▶ إنهاء وضع الصيانة</strong><span>يعيد استقبال جميع الطلبات فوراً</span>";
+    } else {
+      liveDot.classList.remove("warn");
+      liveText.textContent = "متصل • يعمل";
+      document.getElementById("heroStateText").textContent = "أداء اليوم مباشر";
+      quickMaint.textContent = "وضع الصيانة";
+      quickMaint.className = "btn btn-amber btn-sm";
+      pm2Maint.innerHTML = "<strong>⏸ تفعيل وضع الصيانة</strong><span>يوقف استقبال الطلبات مؤقتاً برمز 503</span>";
+    }
 
     // التنبيهات
     const alerts = d.stats.alerts || [];
-    const alertBadge = document.getElementById("alertCountBadge");
+    const alertDot = document.getElementById("alertDot");
     const alertBanner = document.getElementById("alertBanner");
     if (alerts.length > 0) {
-      alertBadge.style.display = "inline-block";
-      alertBadge.textContent = alerts.length;
+      alertDot.textContent = alerts.length;
+      alertDot.classList.add("show");
       alertBanner.classList.add("show");
-      document.getElementById("alertBannerText").textContent =
-        "آخر تنبيه (" + alerts[0].time + "): " + alerts[0].msg;
+      document.getElementById("alertBannerText").textContent = "تنبيه (" + alerts[0].time + "): " + alerts[0].msg;
     } else {
-      alertBadge.style.display = "none";
+      alertDot.classList.remove("show");
       alertBanner.classList.remove("show");
     }
 
-    // حالة الصيانة
-    const badge = document.getElementById("hdrBadge");
-    const badgeText = document.getElementById("hdrBadgeText");
-    const mBtn1 = document.getElementById("quickMaintBtn");
-    const mBtn2 = document.getElementById("pm2MaintBtn");
-    if (d.stats.maintenanceMode) {
-      badge.className = "status-pill pill-warn";
-      badgeText.textContent = "صيانة";
-      mBtn1.textContent = "إنهاء الصيانة";
-      mBtn2.textContent = "تفعيل استقبال الطلبات";
-    } else {
-      badge.className = "status-pill pill-ok";
-      badgeText.textContent = "يعمل";
-      mBtn1.textContent = "وضع الصيانة";
-      mBtn2.textContent = "تفعيل وضع الصيانة";
-    }
+    // الأرقام الأساسية والملخص البشري
+    const total = d.stats.totalRequests || 0;
+    const today = d.stats.todayRequests || 0;
+    const avgMs = total > 0 ? Math.round(d.stats.totalResponseTimeMs / total) : 0;
+    const okRate = total > 0 ? ((d.stats.successRequests / total) * 100).toFixed(1) : "100.0";
 
-    // KPIs
-    const avgMs = d.stats.totalRequests > 0
-      ? Math.round(d.stats.totalResponseTimeMs / d.stats.totalRequests)
-      : 0;
-    const okRate = d.stats.totalRequests > 0
-      ? ((d.stats.successRequests / d.stats.totalRequests) * 100).toFixed(1)
-      : "100.0";
-    const srvEntries = Object.entries(d.stats.services).sort((a, b) => b[1] - a[1]);
-
-    document.getElementById("todayStr").textContent = d.stats.todayDate;
-    document.getElementById("todayCount").textContent = d.stats.todayRequests.toLocaleString();
-    document.getElementById("uniqueCount").textContent = d.stats.uniqueVisitorsToday.toLocaleString();
-    document.getElementById("totalCount").textContent = d.stats.totalRequests.toLocaleString();
+    document.getElementById("todayCount").textContent = today.toLocaleString();
+    document.getElementById("totalCount").textContent = total.toLocaleString();
+    document.getElementById("uniqueCount").textContent = (d.stats.uniqueVisitorsToday || 0).toLocaleString();
     document.getElementById("successRate").textContent = okRate + "%";
-    document.getElementById("respAvg").innerHTML = avgMs + ' <span style="font-size:14px;font-weight:500;color:var(--text-3)">ms</span>';
-    document.getElementById("errCountSub").textContent = d.stats.errorRequests.toLocaleString();
-    document.getElementById("appUptime").textContent = d.node.appUptime;
-    document.getElementById("sysUptime").textContent = "الجهاز: " + d.sys.osUptime;
-    document.getElementById("topService").textContent = srvEntries[0][1] > 0 ? "/" + srvEntries[0][0] : "-";
+    document.getElementById("respAvg").innerHTML = avgMs + ' <span style="font-size:12px;color:var(--text-3)">ms</span>';
+    document.getElementById("respQuality").textContent = speedLabel(avgMs);
+    document.getElementById("totalErrorsBadge").textContent = (d.stats.errorRequests || 0).toLocaleString() + " أخطاء";
+    document.getElementById("totalErrorsBadge").className = (d.stats.errorRequests || 0) > 0 ? "badge b-rose" : "badge b-green";
 
-    // الموارد
+    document.getElementById("heroSummary").textContent = d.stats.maintenanceMode
+      ? "السيرفر لا يستقبل طلبات حالياً حتى يتم إنهاء وضع الصيانة."
+      : "السيرفر مستقر الآن بنسبة نجاح " + okRate + "% وبمتوسط استجابة " + (avgMs > 0 ? avgMs + " مللي ثانية." : "جاهز لاستقبال الطلبات.");
+
+    // ساعة الذروة
+    const hours = d.stats.hourlyTraffic || Array(24).fill(0);
+    const maxHour = Math.max(...hours, 0);
+    const peakIdx = maxHour > 0 ? hours.indexOf(maxHour) : -1;
+    document.getElementById("peakHourVal").textContent = peakIdx >= 0 ? formatHourAr(peakIdx) : "—";
+    document.getElementById("peakHourSub").textContent = peakIdx >= 0 ? maxHour.toLocaleString() + " طلب في الساعة" : "لا توجد ذروة بعد";
+
+    // الحلقات الدائرية
     document.getElementById("cpuVal").textContent = d.sys.cpuPercent + "%";
-    const cpuBar = document.getElementById("cpuBar");
-    cpuBar.style.width = d.sys.cpuPercent + "%";
-    cpuBar.style.background = meterColor(d.sys.cpuPercent);
-    document.getElementById("cpuCores").textContent = d.sys.cores + " Cores";
-    document.getElementById("cpuLoad").textContent = d.sys.loadAvg;
+    document.getElementById("cpuCores").textContent = d.sys.cores + " أنوية";
+    setRing("cpuRing", d.sys.cpuPercent);
 
     document.getElementById("ramVal").textContent = d.sys.ramPercent + "%";
-    const ramBar = document.getElementById("ramBar");
-    ramBar.style.width = d.sys.ramPercent + "%";
-    ramBar.style.background = meterColor(d.sys.ramPercent);
     document.getElementById("ramFraction").textContent = d.sys.usedRamGB + " / " + d.sys.totalRamGB + " GB";
-    document.getElementById("nodeMem").textContent = "RSS: " + d.node.rssMB + " MB • Heap: " + d.node.heapMB + " MB";
+    setRing("ramRing", d.sys.ramPercent);
 
     document.getElementById("diskVal").textContent = d.disk.percent + "%";
-    const diskBar = document.getElementById("diskBar");
-    diskBar.style.width = d.disk.percent + "%";
-    diskBar.style.background = meterColor(d.disk.percent);
-    document.getElementById("diskFree").textContent = "المتبقي: " + d.disk.freeGB + " GB";
-    document.getElementById("diskTotal").textContent = "السعة الكلية: " + d.disk.totalGB + " GB";
+    document.getElementById("diskFree").textContent = "متبقي " + d.disk.freeGB + " GB";
+    setRing("diskRing", d.disk.percent);
 
-    // الرسوم البيانية
-    renderSpark(d.history);
-    const maxHour = Math.max(...d.stats.hourlyTraffic, 1);
-    document.getElementById("hourlyChart").innerHTML = d.stats.hourlyTraffic.map((val, idx) => {
-      const pct = Math.round((val / maxHour) * 100);
-      const hh = String(idx).padStart(2, "0");
-      return '<div class="bar-col" style="height:' + Math.max(pct, 3) + '%" title="' + hh + ':00 — ' + val + ' طلب"></div>';
+    document.getElementById("appUptime").textContent = d.node.appUptime;
+    document.getElementById("nodeRssMini").textContent = d.node.rssMB + " MB";
+
+    // مخطط الساعات
+    const barMax = Math.max(maxHour, 1);
+    document.getElementById("hourlyChart").innerHTML = hours.map((val, idx) => {
+      const pct = Math.round((val / barMax) * 100);
+      const cls = idx === peakIdx && maxHour > 0 ? "bar-fill peak" : "bar-fill";
+      return '<div class="bar-slot"><div class="' + cls + '" style="height:' + Math.max(pct, 3) + '%" title="' + formatHourAr(idx) + ' — ' + val.toLocaleString() + ' طلب"></div></div>';
     }).join("");
 
-    // التحليلات: الدول
-    const total = d.stats.totalRequests || 1;
-    const cList = Object.entries(d.stats.countries).sort((a, b) => b[1] - a[1]).slice(0, 15);
-    document.getElementById("countriesTable").innerHTML = cList.length
-      ? cList.map(([c, n]) => {
-          const pct = ((n / total) * 100).toFixed(1);
-          return '<tr><td><strong>' + esc(c) + '</strong></td><td class="num">' + n.toLocaleString() + '</td><td><div class="pct-cell"><div class="pct-track"><div class="pct-fill" style="width:' + pct + '%"></div></div><span class="pct-num num">' + pct + '%</span></div></td></tr>';
-        }).join("")
-      : '<tr><td colspan="3" class="empty-row">بانتظار وصول طلبات عبر Cloudflare</td></tr>';
+    // المخطط المزدوج
+    renderDualSpark(d.history);
 
-    // الأجهزة
-    const devRows = [
-      ["تطبيق Android / TV", d.stats.devices.androidApp, "#10b981"],
-      ["متصفح هاتف", d.stats.devices.mobileWeb, "#6366f1"],
-      ["كمبيوتر", d.stats.devices.desktop, "#38bdf8"],
-      ["أخرى / بوتات", d.stats.devices.other, "#71717a"]
-    ];
-    document.getElementById("devicesTable").innerHTML = devRows.map(([name, n, col]) => {
-      const pct = d.stats.totalRequests > 0 ? ((n / total) * 100).toFixed(1) : "0.0";
-      return '<tr><td>' + name + '</td><td class="num">' + n.toLocaleString() + '</td><td><div class="pct-cell"><div class="pct-track"><div class="pct-fill" style="width:' + pct + '%;background:' + col + '"></div></div><span class="pct-num num">' + pct + '%</span></div></td></tr>';
-    }).join("");
+    // أبرز الدول في النظرة العامة
+    const denom = total || 1;
+    const topCountries = Object.entries(d.stats.countries || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([code, count]) => ({
+        icon: '<span class="flag">' + countryFlag(code) + '</span>',
+        label: countryArabicName(code),
+        count,
+        pct: ((count / denom) * 100).toFixed(1)
+      }));
+    document.getElementById("topCountriesQuick").innerHTML = renderRankBars(topCountries, "بانتظار وصول زيارات");
 
-    // الأقسام
-    const srvMap = { ytvplus: "YTv Plus", sadeem: "Sadeem TV", floratv: "Flora TV", youtube: "YouTube", web: "Web API", arelim: "ARELim", other: "أخرى" };
-    document.getElementById("servicesTable").innerHTML = Object.entries(d.stats.services).map(([k, n]) => {
-      const pct = d.stats.totalRequests > 0 ? ((n / total) * 100).toFixed(1) : "0.0";
-      const pathStr = k === "other" ? "/" : "/" + k;
-      return '<tr><td>' + (srvMap[k] || esc(k)) + '</td><td class="ltr mono" style="text-align:right;color:var(--text-3)">' + esc(pathStr) + '</td><td class="num">' + n.toLocaleString() + '</td><td class="num" style="color:var(--text-2)">' + pct + '%</td></tr>';
-    }).join("");
+    // دونات الأجهزة
+    renderDeviceDonut(d.stats.devices || {}, total);
 
-    // أكثر الروابط
-    const epList = Object.entries(d.stats.topEndpoints).sort((a, b) => b[1] - a[1]).slice(0, 15);
+    // أنشط الأقسام
+    const srvSorted = Object.entries(d.stats.services || {}).sort((a, b) => b[1] - a[1]);
+    document.getElementById("topServicesQuick").innerHTML = renderRankBars(
+      srvSorted.slice(0, 4).map(([k, count]) => {
+        const m = SERVICE_META[k] || { label: k, color: "#64748b" };
+        return {
+          label: m.label,
+          count,
+          pct: total > 0 ? ((count / denom) * 100).toFixed(1) : "0.0",
+          color: m.color
+        };
+      }),
+      "لا يوجد استخدام للأقسام بعد"
+    );
+
+    // التبويب 2: التحليلات الكاملة
+    renderCountries();
+
+    document.getElementById("devicesFullList").innerHTML = renderRankBars([
+      { icon: "📱", label: "تطبيق أندرويد وتلفاز", count: d.stats.devices.androidApp || 0, pct: total > 0 ? (((d.stats.devices.androidApp || 0) / denom) * 100).toFixed(1) : "0.0", color: "#2dd4bf" },
+      { icon: "📲", label: "متصفح جوال", count: d.stats.devices.mobileWeb || 0, pct: total > 0 ? (((d.stats.devices.mobileWeb || 0) / denom) * 100).toFixed(1) : "0.0", color: "#818cf8" },
+      { icon: "💻", label: "حاسوب مكتبي", count: d.stats.devices.desktop || 0, pct: total > 0 ? (((d.stats.devices.desktop || 0) / denom) * 100).toFixed(1) : "0.0", color: "#38bdf8" },
+      { icon: "🤖", label: "أخرى / بوتات", count: d.stats.devices.other || 0, pct: total > 0 ? (((d.stats.devices.other || 0) / denom) * 100).toFixed(1) : "0.0", color: "#64748b" }
+    ], "لا توجد بيانات");
+
+    document.getElementById("servicesFullList").innerHTML = renderRankBars(
+      srvSorted.map(([k, count]) => {
+        const m = SERVICE_META[k] || { label: k, desc: "", color: "#64748b" };
+        return {
+          label: m.label,
+          sub: m.desc,
+          count,
+          pct: total > 0 ? ((count / denom) * 100).toFixed(1) : "0.0",
+          color: m.color
+        };
+      }),
+      "لا توجد بيانات"
+    );
+
+    const epList = Object.entries(d.stats.topEndpoints || {}).sort((a, b) => b[1] - a[1]).slice(0, 15);
     document.getElementById("endpointsTable").innerHTML = epList.length
       ? epList.map(([ep, n]) =>
-          '<tr><td class="ltr mono" style="text-align:right">' + esc(ep) + '</td><td class="num" style="width:120px"><strong>' + n.toLocaleString() + '</strong></td></tr>'
-        ).join("")
-      : '<tr><td colspan="2" class="empty-row">لا توجد بيانات مسارات بعد</td></tr>';
-
-    // PM2
-    document.getElementById("pm2Count").textContent = d.pm2List.length + " عملية";
-    document.getElementById("pm2Table").innerHTML = d.pm2List.length
-      ? d.pm2List.map(p =>
           '<tr>' +
-            '<td><strong>' + esc(p.name) + '</strong></td>' +
-            '<td class="num mono" style="color:var(--text-2)">' + esc(p.pid) + '</td>' +
-            '<td><span class="badge ' + (p.status === "online" ? "b-green" : "b-rose") + '">' + esc(p.status) + '</span></td>' +
-            '<td class="num">' + esc(p.cpu) + '%</td>' +
-            '<td class="num">' + esc(p.memMB) + ' MB</td>' +
-            '<td class="num">' + esc(p.uptime) + '</td>' +
-            '<td class="num">' + esc(p.restarts) + '</td>' +
+            '<td class="ltr mono" style="text-align:right;font-size:12.5px">' + esc(ep) + '</td>' +
+            '<td><span class="badge b-neutral">' + esc(detectServiceFromPath(ep)) + '</span></td>' +
+            '<td class="num"><strong>' + n.toLocaleString() + '</strong></td>' +
+            '<td class="num muted">' + (total > 0 ? ((n / denom) * 100).toFixed(1) : "0.0") + '%</td>' +
           '</tr>'
         ).join("")
-      : '<tr><td colspan="7" class="empty-row">لا توجد عمليات PM2 مرصودة</td></tr>';
+      : '<tr><td colspan="4" class="empty">لا توجد مسارات مسجلة بعد</td></tr>';
 
+    // التبويب 3: بطاقات PM2
+    document.getElementById("pm2CountBadge").textContent = d.pm2List.length + " عملية";
+    document.getElementById("pm2Cards").innerHTML = d.pm2List.length
+      ? d.pm2List.map(p => {
+          const st = pm2StatusAr(p.status);
+          return '<div class="pm2-card">' +
+            '<div class="pm2-head">' +
+              '<div><div class="pm2-name">' + esc(p.name) + '</div><div class="muted mono" style="font-size:11.5px">PID: ' + esc(p.pid) + '</div></div>' +
+              '<span class="badge ' + st[0] + '">● ' + esc(st[1]) + '</span>' +
+            '</div>' +
+            '<div class="pm2-stats">' +
+              '<div><span>المعالج</span><strong class="num">' + esc(p.cpu) + '%</strong></div>' +
+              '<div><span>الذاكرة</span><strong class="num">' + esc(p.memMB) + ' MB</strong></div>' +
+              '<div><span>التشغيل</span><strong class="num">' + esc(p.uptime) + '</strong></div>' +
+              '<div><span>إعادة</span><strong class="num">' + esc(p.restarts) + '</strong></div>' +
+            '</div>' +
+          '</div>';
+        }).join("")
+      : '<div class="empty" style="grid-column:1/-1">لا توجد عمليات PM2 نشطة حالياً</div>';
+
+    // التبويب 4: الطلبات
     renderReqLogs();
 
-    // معلومات النظام
-    const kv = [
+    // التبويب 5: النظام
+    const infoTiles = [
       ["اسم الجهاز", d.sys.hostname],
       ["نظام التشغيل", d.sys.platform + " (" + d.sys.arch + ")"],
       ["إصدار Node.js", d.node.version],
-      ["IP المحلي", d.net.localIp],
-      ["المنفذ", "3000 (Cloudflare Tunnel)"],
+      ["عنوان الشبكة الداخلي", d.net.localIp],
+      ["المنفذ النشط", "3000 (Cloudflare Tunnel)"],
+      ["مدة تشغيل الجهاز", d.sys.osUptime],
+      ["ذاكرة Node (Heap)", d.node.heapMB + " MB"],
       ["مسار المشروع", d.node.cwd]
     ];
-    document.getElementById("sysInfoTable").innerHTML = kv.map(([k, v]) =>
-      '<div class="kv-row"><span class="kv-key">' + k + '</span><span class="kv-val ltr mono">' + esc(v) + '</span></div>'
+    document.getElementById("sysInfoGrid").innerHTML = infoTiles.map(([k, v]) =>
+      '<div class="info-tile"><span>' + k + '</span><strong class="ltr mono">' + esc(v) + '</strong></div>'
     ).join("");
 
-    // النسخ الاحتياطية
     document.getElementById("backupsTable").innerHTML = d.backups.length
       ? d.backups.map(b =>
           '<tr>' +
-            '<td class="ltr mono" style="text-align:right;font-size:12px">' + esc(b.name) + '</td>' +
-            '<td class="num" style="color:var(--text-2)">' + esc(b.sizeKB) + ' KB</td>' +
-            '<td class="num" style="color:var(--text-3);font-size:12px">' + esc(b.date) + '</td>' +
+            '<td class="ltr mono" style="text-align:right;font-size:11.5px">' + esc(b.name) + '</td>' +
+            '<td class="num muted">' + esc(b.sizeKB) + ' KB</td>' +
+            '<td class="num muted" style="font-size:11.5px">' + esc(b.date) + '</td>' +
             '<td><a class="btn btn-sm" style="text-decoration:none" href="/admin/api/backups/download/' + encodeURIComponent(b.name) + '?token=' + encodeURIComponent(token) + '">تنزيل</a></td>' +
           '</tr>'
         ).join("")
-      : '<tr><td colspan="4" class="empty-row">لا توجد نسخ احتياطية بعد</td></tr>';
+      : '<tr><td colspan="4" class="empty">لا توجد نسخ احتياطية بعد</td></tr>';
 
-    // التنبيهات
     document.getElementById("alertsTable").innerHTML = alerts.length
       ? alerts.map(a =>
-          '<tr><td class="num mono" style="color:var(--text-3);white-space:nowrap">' + esc(a.time) + '</td><td style="color:' + (a.level === "danger" ? "#fda4af" : "#fcd34d") + '">' + esc(a.msg) + '</td></tr>'
+          '<tr>' +
+            '<td class="num mono muted" style="white-space:nowrap">' + esc(a.time) + '</td>' +
+            '<td><span class="badge ' + (a.level === "danger" ? "b-rose" : "b-amber") + '">' + (a.level === "danger" ? "حرج" : "تحذير") + '</span></td>' +
+            '<td>' + esc(a.msg) + '</td>' +
+          '</tr>'
         ).join("")
-      : '<tr><td colspan="2" class="empty-row">لا توجد تنبيهات، النظام مستقر</td></tr>';
+      : '<tr><td colspan="3" class="empty">لا توجد تنبيهات، كل شيء يعمل بهدوء</td></tr>';
 
-    // سجل النشاط
-    document.getElementById("auditTable").innerHTML = d.stats.adminActivity.length
+    document.getElementById("auditTable").innerHTML = (d.stats.adminActivity || []).length
       ? d.stats.adminActivity.map(a =>
-          '<tr><td class="num mono" style="color:var(--text-3);white-space:nowrap;font-size:12px">' + esc(a.time) + '</td><td class="ltr mono" style="font-size:12px;color:var(--text-2)">' + esc(a.ip) + '</td><td>' + esc(a.action) + '</td></tr>'
+          '<tr>' +
+            '<td class="num mono muted" style="white-space:nowrap;font-size:11.5px">' + esc(a.time) + '</td>' +
+            '<td class="ltr mono muted" style="font-size:11.5px">' + esc(a.ip) + '</td>' +
+            '<td>' + esc(a.action) + '</td>' +
+          '</tr>'
         ).join("")
-      : '<tr><td colspan="3" class="empty-row">لا يوجد نشاط مسجل بعد</td></tr>';
+      : '<tr><td colspan="3" class="empty">لا يوجد نشاط مسجل بعد</td></tr>';
   }
 
-  function statusBadgeClass(code) {
-    if (code >= 500) return "b-rose";
-    if (code >= 400) return "b-amber";
-    if (code >= 300) return "b-sky";
-    return "b-green";
+  function setLogFilter(mode, btn) {
+    reqStatusFilter = mode;
+    document.querySelectorAll("[data-lf]").forEach(b => b.classList.remove("active-filter"));
+    btn.classList.add("active-filter");
+    renderReqLogs();
   }
 
   function renderReqLogs() {
     if (!cachedData) return;
     const q = (document.getElementById("reqFilter").value || "").toLowerCase();
-    const filtered = (cachedData.stats.recentLogs || []).filter(l =>
-      (l.path || "").toLowerCase().includes(q) ||
-      (l.ip || "").toLowerCase().includes(q) ||
-      (l.country || "").toLowerCase().includes(q)
-    );
-    document.getElementById("reqLogsTable").innerHTML = filtered.length
-      ? filtered.map(l =>
-          '<tr>' +
-            '<td class="num mono" style="color:var(--text-3);white-space:nowrap">' + esc(l.time) + '</td>' +
-            '<td><span class="badge b-neutral">' + esc(l.method) + '</span></td>' +
+    const list = (cachedData.stats.recentLogs || []).filter(l => {
+      if (reqStatusFilter === "ok" && l.status >= 400) return false;
+      if (reqStatusFilter === "err" && l.status < 400) return false;
+      if (!q) return true;
+      const cName = countryArabicName(l.country).toLowerCase();
+      return (l.path || "").toLowerCase().includes(q) ||
+        (l.ip || "").toLowerCase().includes(q) ||
+        (l.country || "").toLowerCase().includes(q) ||
+        cName.includes(q);
+    });
+
+    document.getElementById("reqLogsTable").innerHTML = list.length
+      ? list.map(l => {
+          const st = statusInfo(l.status);
+          return '<tr>' +
+            '<td class="num mono muted" style="white-space:nowrap">' + esc(l.time) + '</td>' +
+            '<td><span class="badge b-neutral mono">' + esc(l.method) + '</span></td>' +
             '<td class="ltr mono" style="text-align:right;font-size:12px">' + esc(l.path) + '</td>' +
-            '<td><span class="badge ' + statusBadgeClass(l.status) + '">' + esc(l.status) + '</span></td>' +
-            '<td class="num" style="color:var(--text-2);white-space:nowrap">' + esc(l.ms) + ' ms</td>' +
-            '<td><strong>' + esc(l.country) + '</strong></td>' +
-            '<td class="ltr mono" style="color:var(--text-3);font-size:12px">' + esc(l.ip) + '</td>' +
-          '</tr>'
-        ).join("")
-      : '<tr><td colspan="7" class="empty-row">لا توجد طلبات مطابقة</td></tr>';
+            '<td><span class="badge ' + st[0] + '">' + esc(l.status) + ' • ' + st[1] + '</span></td>' +
+            '<td class="num" style="white-space:nowrap;color:' + (l.ms > 450 ? "var(--amber)" : "var(--text-2)") + '">' + esc(l.ms) + ' ms</td>' +
+            '<td style="white-space:nowrap"><span class="flag" style="font-size:15px;margin-left:5px">' + countryFlag(l.country) + '</span>' + esc(countryArabicName(l.country)) + '</td>' +
+            '<td class="ltr mono muted" style="font-size:11.5px">' + esc(l.ip) + '</td>' +
+          '</tr>';
+        }).join("")
+      : '<tr><td colspan="7" class="empty">لا توجد طلبات مطابقة</td></tr>';
   }
 
+  // ==========================================
+  // تنفيذ الأوامر والنسخ الاحتياطي
+  // ==========================================
   async function pm2Action(act) {
     if (["restart", "reset-stats", "update"].includes(act) && !confirm("هل أنت متأكد من تنفيذ هذا الإجراء؟")) return;
-    const card = document.getElementById("pm2OutputCard");
+    const wrap = document.getElementById("pm2OutputWrap");
     const box = document.getElementById("pm2Output");
-    card.classList.add("show");
-    box.textContent = "جاري التنفيذ...";
+    if (wrap) wrap.style.display = "block";
+    if (box) box.textContent = "جاري التنفيذ...";
 
     try {
       const res = await fetch("/admin/api/action/" + act, {
@@ -1944,11 +2488,11 @@ router.get("/", (req, res) => {
         headers: { "x-admin-token": token }
       });
       const data = await res.json();
-      box.textContent = data.output || "تم التنفيذ.";
-      toast("تم تنفيذ الإجراء بنجاح");
+      if (box) box.textContent = data.output || "تم التنفيذ.";
+      toast(data.output || "تم تنفيذ الإجراء");
       fetchAll();
     } catch (e) {
-      box.textContent = "حدث خطأ أثناء الاتصال بالسيرفر.";
+      if (box) box.textContent = "حدث خطأ أثناء الاتصال بالسيرفر.";
       toast("فشل تنفيذ الإجراء", "err");
     }
   }
@@ -1961,25 +2505,23 @@ router.get("/", (req, res) => {
         headers: { "x-admin-token": token }
       });
       const data = await res.json();
-      box.textContent = data.output || "لا توجد سجلات.";
+      box.textContent = data.output || "لا توجد سجلات حالياً.";
     } catch (e) {
       box.textContent = "تعذر جلب السجلات.";
     }
   }
 
   async function copyLog() {
-    const text = document.getElementById("serverLogBox").textContent;
     try {
-      await navigator.clipboard.writeText(text);
-      toast("تم نسخ السجل");
+      await navigator.clipboard.writeText(document.getElementById("serverLogBox").textContent);
+      toast("تم نسخ السجل إلى الحافظة");
     } catch (e) {
       toast("تعذر النسخ", "err");
     }
   }
 
   function downloadLog() {
-    const text = document.getElementById("serverLogBox").textContent;
-    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const blob = new Blob([document.getElementById("serverLogBox").textContent], { type: "text/plain;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "xstarts-log-" + new Date().toISOString().slice(0, 10) + ".txt";
@@ -2095,7 +2637,6 @@ router.get("/api/full-status", apiAuth, (req, res) => {
   });
 });
 
-// أوامر PM2 الآمنة
 router.post("/api/action/:act", apiAuth, (req, res) => {
   const act = req.params.act;
   const ip = getClientIp(req);
@@ -2116,6 +2657,7 @@ router.post("/api/action/:act", apiAuth, (req, res) => {
     state.countries = {};
     state.topEndpoints = {};
     state.recentLogs = [];
+    state.hourlyTraffic = Array(24).fill(0);
     Object.keys(state.services).forEach(k => (state.services[k] = 0));
     Object.keys(state.devices).forEach(k => (state.devices[k] = 0));
     saveStats();
@@ -2149,7 +2691,6 @@ router.post("/api/action/:act", apiAuth, (req, res) => {
   res.status(400).json({ output: "إجراء غير مدعوم" });
 });
 
-// جلب السجلات
 router.get("/api/logs", apiAuth, (req, res) => {
   const type = req.query.type === "err" ? "--err" : "--out";
   const lines = Math.min(parseInt(req.query.lines, 10) || 100, 1000);
@@ -2158,7 +2699,6 @@ router.get("/api/logs", apiAuth, (req, res) => {
   });
 });
 
-// النسخ الاحتياطي للإحصائيات والبيانات
 router.post("/api/backups/create", apiAuth, (req, res) => {
   saveStats();
   const fileName = `backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
@@ -2174,7 +2714,6 @@ router.get("/api/backups/download/:file", apiAuth, (req, res) => {
   res.status(404).send("الملف غير موجود");
 });
 
-// إنهاء جميع الجلسات
 router.post("/api/logout-all", apiAuth, (req, res) => {
   activeSessions.clear();
   logAdminActivity(getClientIp(req), "إنهاء جميع جلسات الأدمن النشطة");
