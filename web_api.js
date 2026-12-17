@@ -14,6 +14,7 @@ const TOKEN_SECRET = process.env.STREAM_TOKEN_SECRET || crypto.randomBytes(32).t
 const TOKEN_TTL_SEC = 14400; // 4 ساعات
 
 // وكلاء HTTP/HTTPS مع Keep-Alive وتجمعات اتصالات كبيرة
+// (rejectUnauthorized: false فقط للاتصال بسيرفرات البث ذات الشهادات غير القياسية)
 const httpAgent = new http.Agent({
     keepAlive: true,
     keepAliveMsecs: 30000,
@@ -29,26 +30,27 @@ const httpsAgent = new https.Agent({
     maxSockets: 512,
     maxFreeSockets: 128,
     timeout: 15000,
-    scheduling: 'lifo'
+    scheduling: 'lifo',
+    rejectUnauthorized: false
 });
 
 const axiosInstance = axios.create({
     httpAgent,
     httpsAgent,
-    maxRedirects: 4,
+    maxRedirects: 5,
     decompress: true
 });
 
 // كاش سريع بدون استنساخ الكائنات (useClones: false = أسرع بـ 5x ويوفر الرام)
 const matchesCache = new NodeCache({ stdTTL: 45, checkperiod: 30, useClones: false, maxKeys: 10 });
-const serverCache = new NodeCache({ stdTTL: 1800, checkperiod: 120, useClones: false, maxKeys: 500 });
+const serverCache = new NodeCache({ stdTTL: 1800, checkperiod: 120, useClones: false, maxKeys: 800 });
 const m3u8Cache = new NodeCache({ stdTTL: 2, checkperiod: 5, useClones: false, maxKeys: 400 });
 
 // كاش LRU محدود الحجم لقطع الفيديو TS (يحمي السيرفر من انهيار الرام تحت الضغط)
 const SEGMENT_TTL_MS = 10000; // 10 ثوانٍ
-const MAX_SEGMENT_CACHE_BYTES = 180 * 1024 * 1024; // 180 MB كحد أقصى للرام
-const MAX_SINGLE_SEGMENT_BYTES = 6 * 1024 * 1024; // لا تخزن قطعة أكبر من 6 MB
-const segmentCache = new Map(); // key -> { buffer, expiresAt, size }
+const MAX_SEGMENT_CACHE_BYTES = 180 * 1024 * 1024; // 180 MB كحد أقصى
+const MAX_SINGLE_SEGMENT_BYTES = 6 * 1024 * 1024; // حد القطعة الواحدة 6 MB
+const segmentCache = new Map(); // key -> { buffer, expiresAt, size, contentType }
 let segmentCacheBytes = 0;
 
 // منع تكرار الطلبات المتزامنة (Request Coalescing / Singleflight)
@@ -69,11 +71,10 @@ setInterval(() => {
     if (segmentCacheBytes < 0) segmentCacheBytes = 0;
 }, 5000).unref();
 
-function setSegmentCache(key, buffer) {
+function setSegmentCache(key, buffer, contentType) {
     const size = buffer.length;
     if (size === 0 || size > MAX_SINGLE_SEGMENT_BYTES) return;
 
-    // إزالة القديم عند الوصول للحد الأقصى للرام
     while (segmentCacheBytes + size > MAX_SEGMENT_CACHE_BYTES && segmentCache.size > 0) {
         const oldestKey = segmentCache.keys().next().value;
         const oldest = segmentCache.get(oldestKey);
@@ -90,6 +91,7 @@ function setSegmentCache(key, buffer) {
     segmentCache.set(key, {
         buffer,
         size,
+        contentType: contentType || 'video/MP2T',
         expiresAt: Date.now() + SEGMENT_TTL_MS
     });
     segmentCacheBytes += size;
@@ -103,7 +105,7 @@ function getSegmentCache(key) {
         segmentCache.delete(key);
         return null;
     }
-    return entry.buffer;
+    return entry;
 }
 
 // السماح بتضمين iframe مع تعطيل هيدر الحماية من التضمين
@@ -114,13 +116,12 @@ router.use((req, res, next) => {
 });
 
 // ==========================================
-// 2. دوال مساعدة آمنة وسريعة
+// 2. دوال مساعدة (حقن وتطبيع الهيدرز بدون تكرار)
 // ==========================================
 const encodeId = (id) => Buffer.from(String(id), 'utf-8').toString('base64url');
 const decodeId = (encoded) => {
     const str = String(encoded || '').trim();
     if (!str) return '';
-    // دعم base64 العادي و base64url
     const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
     return Buffer.from(normalized, 'base64').toString('utf-8');
 };
@@ -139,7 +140,62 @@ const getProtocol = (req) => {
     return req.protocol || 'https';
 };
 
-// توكن HMAC بدون حالة (Zero RAM! يعمل حتى مع PM2 Cluster وملايين الطلبات)
+// توحيد وتنظيف الهيدرز لمنع تكرار Referer/User-Agent/Origin بأحرف مختلفة
+function normalizeHeaders(rawHeaders = {}, fallbackUrl = '', fallbackAgent = '') {
+    const out = {};
+    const seenLower = new Set();
+
+    const canonicalName = (key) => {
+        const l = key.toLowerCase();
+        if (l === 'user-agent') return 'User-Agent';
+        if (l === 'referer') return 'Referer';
+        if (l === 'origin') return 'Origin';
+        if (l === 'accept') return 'Accept';
+        if (l === 'accept-language') return 'Accept-Language';
+        if (l === 'cookie') return 'Cookie';
+        if (l === 'authorization') return 'Authorization';
+        return key;
+    };
+
+    for (const [k, v] of Object.entries(rawHeaders || {})) {
+        if (v === undefined || v === null || String(v).trim() === '') continue;
+        const lower = k.toLowerCase().trim();
+        // تجاهل host و content-length حتى يضبطهما axios تلقائياً
+        if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
+        if (!seenLower.has(lower)) {
+            out[canonicalName(k.trim())] = String(v).trim();
+            seenLower.add(lower);
+        }
+    }
+
+    if (!seenLower.has('user-agent')) {
+        out['User-Agent'] = fallbackAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+        seenLower.add('user-agent');
+    }
+
+    if (!seenLower.has('accept')) {
+        out['Accept'] = '*/*';
+    }
+
+    if (fallbackUrl) {
+        try {
+            const parsed = new URL(fallbackUrl);
+            const origin = `${parsed.protocol}//${parsed.host}`;
+            if (!seenLower.has('referer')) {
+                out['Referer'] = origin + '/';
+                seenLower.add('referer');
+            }
+            if (!seenLower.has('origin')) {
+                out['Origin'] = origin;
+                seenLower.add('origin');
+            }
+        } catch {}
+    }
+
+    return out;
+}
+
+// توكن HMAC بدون حالة (Zero RAM! متوافق مع PM2 Cluster)
 const generateSecureToken = (ip) => {
     const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SEC;
     const payload = `${ip}.${exp}`;
@@ -166,7 +222,6 @@ const verifySecureToken = (token, ip) => {
     }
 };
 
-// التحقق من أمان رابط الـ segment (منع SSRF / الروابط الداخلية)
 function isSafeExternalUrl(rawUrl) {
     try {
         const parsed = new URL(rawUrl);
@@ -176,10 +231,10 @@ function isSafeExternalUrl(rawUrl) {
             h === 'localhost' ||
             h === '127.0.0.1' ||
             h === '::1' ||
+            h === '169.254.169.254' ||
             h.startsWith('10.') ||
             h.startsWith('192.168.') ||
-            /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
-            h === '169.254.169.254'
+            /^172\.(1[6-9]|2\d|3[01])\./.test(h)
         ) {
             return false;
         }
@@ -189,7 +244,7 @@ function isSafeExternalUrl(rawUrl) {
     }
 }
 
-async function fetchWithFallback(path, timeout = 7000) {
+async function fetchWithFallback(path, timeout = 8000) {
     const hosts = ['https://pc.ytvplus.buzz', 'https://mob.ytvplus.buzz'];
     let lastError = null;
     for (const host of hosts) {
@@ -206,7 +261,6 @@ async function fetchWithFallback(path, timeout = 7000) {
 async function getRawMatches() {
     const cached = matchesCache.get('raw_matches');
     if (cached) return cached;
-
     if (activeMatchesPromise) return activeMatchesPromise;
 
     activeMatchesPromise = fetchWithFallback('/ytvplus/mach')
@@ -222,11 +276,62 @@ async function getRawMatches() {
     return activeMatchesPromise;
 }
 
+// استخراج رابط السيرفر + كل الهيدرز المحقونة (سواء في JSON داخل url أو مباشرة في srv.data)
+function parseServerEntry(srv, fallbackIndex) {
+    if (!srv || !srv.data || !srv.data.url) return null;
+
+    let realUrl = '';
+    let userAgent = '';
+    let swapKey = null;
+    let swapVal = null;
+    let rawHeaders = {};
+
+    // دمج الهيدرز إذا كانت موجودة مباشرة في srv.data
+    if (srv.data.headers && typeof srv.data.headers === 'object') {
+        rawHeaders = { ...rawHeaders, ...srv.data.headers };
+    }
+    if (srv.data.agent) userAgent = String(srv.data.agent);
+    if (srv.data.referer) rawHeaders['Referer'] = String(srv.data.referer);
+    if (srv.data.origin) rawHeaders['Origin'] = String(srv.data.origin);
+    if (srv.data.swap && typeof srv.data.swap === 'object') {
+        swapKey = Object.keys(srv.data.swap)[0] || null;
+        swapVal = swapKey ? srv.data.swap[swapKey] : null;
+    }
+
+    const rawUrlStr = String(srv.data.url).trim();
+    if (rawUrlStr.startsWith('{') && rawUrlStr.endsWith('}')) {
+        try {
+            const nestedObj = JSON.parse(rawUrlStr);
+            realUrl = nestedObj.url || '';
+            if (nestedObj.agent) userAgent = String(nestedObj.agent);
+            if (nestedObj.referer) rawHeaders['Referer'] = String(nestedObj.referer);
+            if (nestedObj.origin) rawHeaders['Origin'] = String(nestedObj.origin);
+            if (nestedObj.headers && typeof nestedObj.headers === 'object') {
+                rawHeaders = { ...rawHeaders, ...nestedObj.headers };
+            }
+            if (nestedObj.swap && typeof nestedObj.swap === 'object') {
+                swapKey = Object.keys(nestedObj.swap)[0] || swapKey;
+                if (swapKey) swapVal = nestedObj.swap[swapKey];
+            }
+        } catch {
+            realUrl = rawUrlStr;
+        }
+    } else {
+        realUrl = rawUrlStr;
+    }
+
+    if (!realUrl || !isSafeExternalUrl(realUrl)) return null;
+
+    const customHeaders = normalizeHeaders(rawHeaders, realUrl, userAgent);
+    const name = srv.name || `سيرفر ${fallbackIndex + 1}`;
+    return { realUrl, customHeaders, swapKey, swapVal, name };
+}
+
 // جلب السيرفرات لمباراة مع Singleflight + Cache
 async function getParsedServers(id_live) {
     const cacheKey = `servers_${id_live}`;
     const cached = serverCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached && cached.length > 0) return cached;
 
     if (activeServerPromises.has(id_live)) {
         return activeServerPromises.get(id_live);
@@ -237,50 +342,12 @@ async function getParsedServers(id_live) {
             const rawList = Array.isArray(serversRes.data) ? serversRes.data : [];
             const parsedServers = [];
 
-            rawList.forEach((srv, index) => {
-                if (!srv || !srv.data || !srv.data.url) return;
-
-                let realUrl = '';
-                let customHeaders = {};
-                let swapKey = null;
-                let swapVal = null;
-                let userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-
-                try {
-                    const rawUrlStr = String(srv.data.url).trim();
-                    if (rawUrlStr.startsWith('{') && rawUrlStr.endsWith('}')) {
-                        const nestedObj = JSON.parse(rawUrlStr);
-                        realUrl = nestedObj.url || '';
-                        if (nestedObj.agent) userAgent = nestedObj.agent;
-                        if (nestedObj.swap && typeof nestedObj.swap === 'object') {
-                            swapKey = Object.keys(nestedObj.swap)[0] || null;
-                            swapVal = swapKey ? nestedObj.swap[swapKey] : null;
-                        }
-                        if (nestedObj.headers && typeof nestedObj.headers === 'object') {
-                            customHeaders = { ...nestedObj.headers };
-                        }
-                    } else {
-                        realUrl = rawUrlStr;
-                    }
-
-                    if (!customHeaders['User-Agent']) customHeaders['User-Agent'] = userAgent;
-                    if (realUrl) {
-                        const parsedUrl = new URL(realUrl);
-                        const origin = `${parsedUrl.protocol}//${parsedUrl.host}`;
-                        if (!customHeaders['Referer']) customHeaders['Referer'] = origin + '/';
-                        if (!customHeaders['Origin']) customHeaders['Origin'] = origin;
-                    }
-                } catch {
-                    realUrl = String(srv.data.url || '');
-                }
-
-                if (!realUrl || !isSafeExternalUrl(realUrl)) return;
-
-                const cleanName = srv.name || `سيرفر ${parsedServers.length + 1}`;
-                const serverConfig = { realUrl, customHeaders, swapKey, swapVal, name: cleanName };
+            rawList.forEach((srv) => {
+                const config = parseServerEntry(srv, parsedServers.length);
+                if (!config) return;
                 const idx = parsedServers.length;
-                serverCache.set(`srv_${id_live}_${idx}`, serverConfig);
-                parsedServers.push({ index: idx, name: cleanName });
+                serverCache.set(`srv_${id_live}_${idx}`, config);
+                parsedServers.push({ index: idx, name: config.name });
             });
 
             if (parsedServers.length > 0) {
@@ -296,7 +363,75 @@ async function getParsedServers(id_live) {
     return promise;
 }
 
-// === حماية الستريم السريعة ===
+// جلب إعدادات سيرفر محدد مع إعادة التحميل التلقائي إذا اختفى من الكاش
+async function getServerConfig(id_live, serverIndex) {
+    const key = `srv_${id_live}_${serverIndex}`;
+    let cfg = serverCache.get(key);
+    if (cfg) return cfg;
+
+    // إعادة التحميل التلقائي (يعالج مشكلة تعدد عمال PM2 أو انتهاء مدة الكاش)
+    await getParsedServers(id_live);
+    return serverCache.get(key) || null;
+}
+
+// بناء رابط بروكسي لإعادة كتابة أسطر M3U8 (يدعم أيضاً #EXT-X-KEY و #EXT-X-MAP)
+function resolveSegmentUrl(rawRef, baseUrl, swapKey, swapVal) {
+    let segUrl = rawRef;
+    if (!/^https?:\/\//i.test(segUrl)) {
+        try {
+            segUrl = new URL(rawRef, baseUrl).toString();
+        } catch {
+            segUrl = baseUrl + rawRef;
+        }
+    }
+    if (swapKey && swapVal !== null && segUrl.includes(swapKey)) {
+        segUrl = segUrl.replaceAll(swapKey, String(swapVal));
+    }
+    return segUrl;
+}
+
+function rewriteM3u8Content(rawM3u8, finalBaseUrl, srvConfig, reqBaseUrl, id, s, tk) {
+    const wrapProxy = (targetUrl, isPlaylist = false) => {
+        const endpoint = isPlaylist ? 'playlist.m3u8' : 'segment.ts';
+        return `${reqBaseUrl}/proxy/${endpoint}?id=${encodeURIComponent(id)}&s=${encodeURIComponent(s)}&tk=${encodeURIComponent(tk)}&url=${encodeURIComponent(targetUrl)}`;
+    };
+
+    const lines = String(rawM3u8).split('\n');
+    const out = new Array(lines.length);
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+            out[i] = line;
+            continue;
+        }
+
+        // إعادة كتابة الروابط داخل #EXT-X-KEY و #EXT-X-MAP و #EXT-X-MEDIA لكي تُحقن الهيدرز أيضاً!
+        if (trimmed.startsWith('#')) {
+            if (trimmed.includes('URI="')) {
+                out[i] = line.replace(/URI="([^"]+)"/g, (_, uri) => {
+                    const resolved = resolveSegmentUrl(uri, finalBaseUrl, srvConfig.swapKey, srvConfig.swapVal);
+                    const isSubPlaylist = /\.m3u8(\?|$)/i.test(resolved);
+                    return `URI="${wrapProxy(resolved, isSubPlaylist)}"`;
+                });
+            } else {
+                out[i] = line;
+            }
+            continue;
+        }
+
+        // سطر رابط قطعة فيديو TS أو قائمة جودة فرعية M3U8
+        const resolved = resolveSegmentUrl(trimmed, finalBaseUrl, srvConfig.swapKey, srvConfig.swapVal);
+        const isSubPlaylist = /\.m3u8(\?|$)/i.test(resolved);
+        out[i] = wrapProxy(resolved, isSubPlaylist);
+    }
+
+    return out.join('\n');
+}
+
+// === حماية الستريم ===
 const verifyStreamAccess = (req, res, next) => {
     const { tk } = req.query;
     const clientIp = getClientIp(req);
@@ -305,24 +440,24 @@ const verifyStreamAccess = (req, res, next) => {
         return res.status(403).send('Access Denied');
     }
 
+    // منع السرقات الخارجية فقط إذا أرسل المتصفح Referer من دومين مختلف
+    // (عدم وجود Referer في بعض متصفحات الهاتف/الـ WebView/iframe يجب ألا يحجب البث)
     const referer = req.headers.referer || req.headers.origin || '';
-    const host = req.get('host') || '';
-    const userAgent = req.headers['user-agent'] || '';
-    const isApple = /iPhone|iPad|iPod|AppleCoreMedia|Safari/i.test(userAgent);
-
-    if (!referer && !isApple) {
-        return res.status(403).send('Direct Access Not Allowed');
-    }
-
-    if (referer && host && !referer.includes(host)) {
-        return res.status(403).send('Hotlinking Not Allowed');
+    const host = (req.get('host') || '').toLowerCase();
+    if (referer && host) {
+        try {
+            const refHost = new URL(referer).host.toLowerCase();
+            if (refHost && refHost !== host) {
+                return res.status(403).send('Hotlinking Not Allowed');
+            }
+        } catch {}
     }
 
     next();
 };
 
 // ==========================================
-// 3. مسار الـ API (نظيف وسريع بدون بيانات غير ضرورية)
+// 3. مسار الـ API (نظيف وسريع بدون بيانات زائدة)
 // ==========================================
 router.get('/', async (req, res) => {
     try {
@@ -361,13 +496,14 @@ router.get('/', async (req, res) => {
             total: cleanMatches.length,
             data: cleanMatches
         });
-    } catch {
+    } catch (err) {
+        console.error('[API /] Error:', err.message);
         res.status(502).json({ status: 'error', message: 'تعذر جلب جدول المباريات حالياً' });
     }
 });
 
 // ==========================================
-// 4. واجهة المشغل الاحترافية (مترجمة مسبقاً EJS لأقصى سرعة)
+// 4. واجهة المشغل الاحترافية (مترجمة مسبقاً EJS)
 // ==========================================
 const playerTemplate = `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -379,7 +515,7 @@ const playerTemplate = `<!DOCTYPE html>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800;900&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <style>
         *, *::before, *::after {
             box-sizing: border-box;
@@ -455,7 +591,7 @@ const playerTemplate = `<!DOCTYPE html>
 
         @keyframes spin { to { transform: rotate(360deg); } }
 
-        /* Centered Message Card (Replaces Mute Overlay — triggers Smart Ad on click or X) */
+        /* Centered Message Card (with X close button -> Unmutes + triggers Smart Ad) */
         .center-notice-backdrop {
             position: absolute;
             inset: 0;
@@ -555,7 +691,7 @@ const playerTemplate = `<!DOCTYPE html>
             box-shadow: 0 6px 20px rgba(16, 185, 129, 0.3);
         }
 
-        /* Toast for Auto-failover / Notifications */
+        /* Toast */
         .player-toast {
             position: absolute;
             top: 72px;
@@ -580,7 +716,7 @@ const playerTemplate = `<!DOCTYPE html>
             transform: translateX(-50%) translateY(0);
         }
 
-        /* Top & Bottom Sleek Bars */
+        /* Top & Bottom HUD Bars */
         .hud-bar {
             position: absolute;
             inset-inline: 12px;
@@ -598,19 +734,11 @@ const playerTemplate = `<!DOCTYPE html>
             transition: opacity 0.3s ease, transform 0.3s ease;
         }
 
-        .hud-top {
-            top: max(12px, env(safe-area-inset-top));
-        }
-
-        .hud-bottom {
-            bottom: max(12px, env(safe-area-inset-bottom));
-        }
+        .hud-top { top: max(12px, env(safe-area-inset-top)); }
+        .hud-bottom { bottom: max(12px, env(safe-area-inset-bottom)); }
 
         .player-container.hide-ui { cursor: none; }
-        .player-container.hide-ui .hud-bar {
-            opacity: 0;
-            pointer-events: none;
-        }
+        .player-container.hide-ui .hud-bar { opacity: 0; pointer-events: none; }
         .player-container.hide-ui .hud-top { transform: translateY(-10px); }
         .player-container.hide-ui .hud-bottom { transform: translateY(10px); }
 
@@ -667,11 +795,7 @@ const playerTemplate = `<!DOCTYPE html>
             100% { box-shadow: 0 0 0 0 rgba(255, 46, 85, 0); }
         }
 
-        .controls-group {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
+        .controls-group { display: flex; align-items: center; gap: 8px; }
 
         .ctrl-btn {
             width: 36px;
@@ -781,16 +905,8 @@ const playerTemplate = `<!DOCTYPE html>
             color: #fff;
         }
 
-        .server-item.failed {
-            opacity: 0.55;
-        }
-
-        .badge-status {
-            font-size: 11px;
-            font-weight: 700;
-            color: #10b981;
-        }
-
+        .server-item.failed { opacity: 0.55; }
+        .badge-status { font-size: 11px; font-weight: 700; color: #10b981; }
         .server-item.failed .badge-status { color: #fb7185; }
 
         @media (max-width: 520px) {
@@ -812,7 +928,7 @@ const playerTemplate = `<!DOCTYPE html>
         <!-- Toast -->
         <div id="playerToast" class="player-toast"></div>
 
-        <!-- Centered Message Popup (with X close button -> triggers Smart Ad + Unmutes) -->
+        <!-- Centered Message Popup -->
         <div id="centerNotice" class="center-notice-backdrop hidden" role="dialog" aria-label="تفعيل الصوت والبث">
             <div class="center-notice-card" id="centerNoticeCard">
                 <button type="button" class="notice-close-x" id="noticeCloseBtn" aria-label="إغلاق">&times;</button>
@@ -829,7 +945,6 @@ const playerTemplate = `<!DOCTYPE html>
             </div>
         </div>
 
-        <!-- Native Video Element (iOS Safari compatible fullscreen) -->
         <video id="video" playsinline webkit-playsinline x5-playsinline autoplay muted preload="auto"></video>
 
         <!-- Top HUD -->
@@ -894,7 +1009,7 @@ const playerTemplate = `<!DOCTYPE html>
     <script>
         (function () {
             /* =====================================================
-               1) Smart Geo-CPM Ad Rotation (Matches Frontend Rules)
+               1) Smart Geo-CPM Ad Rotation
                ===================================================== */
             const AD_LINK_1 = 'https://asiafilm.org/4/82cf69c99b49c6b4d9851416378977e0';
             const AD_LINK_2 = 'https://uplcm.com/4/12038862';
@@ -904,7 +1019,6 @@ const playerTemplate = `<!DOCTYPE html>
                 'US','CA','AU','NZ'
             ]);
             const GULF_TZ = new Set(['Asia/Riyadh','Asia/Dubai','Asia/Kuwait','Asia/Qatar','Asia/Bahrain','Asia/Muscat']);
-            // 70% Link 2 / 30% Link 1 for High-CPM
             const HIGH_CPM_CYCLE = [2, 2, 2, 1, 2, 2, 2, 1, 2, 1];
             const STANDARD_CYCLE = [1, 2];
 
@@ -952,13 +1066,11 @@ const playerTemplate = `<!DOCTYPE html>
             function fireAdOnce() {
                 if (adFiredOnce) return;
                 adFiredOnce = true;
-                try {
-                    window.open(getNextAdUrl(), '_blank', 'noopener,noreferrer');
-                } catch {}
+                try { window.open(getNextAdUrl(), '_blank', 'noopener,noreferrer'); } catch {}
             }
 
             /* =====================================================
-               2) Player Variables & DOM References
+               2) Player Variables
                ===================================================== */
             const video = document.getElementById('video');
             const playerContainer = document.getElementById('playerContainer');
@@ -1025,7 +1137,6 @@ const playerTemplate = `<!DOCTYPE html>
                 const isFs = !!(doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || video.webkitDisplayingFullscreen);
 
                 if (!isFs) {
-                    // الأولوية على iPhone/iOS هي العنصر video نفسه باستخدام webkitEnterFullscreen
                     if (typeof video.webkitEnterFullscreen === 'function' && /iPhone|iPod/i.test(navigator.userAgent)) {
                         try { video.webkitEnterFullscreen(); return; } catch {}
                     }
@@ -1057,7 +1168,7 @@ const playerTemplate = `<!DOCTYPE html>
             });
 
             /* =====================================================
-               4) Centered Message Popup -> Unmute + Smart Ad
+               4) Centered Notice -> Unmute + Smart Ad
                ===================================================== */
             function dismissNoticeAndPlayAudio(e) {
                 if (e) e.stopPropagation();
@@ -1079,9 +1190,7 @@ const playerTemplate = `<!DOCTYPE html>
                5) Smart Server Failover Engine
                ===================================================== */
             function updateServerUI(idx) {
-                if (serverLabel && servers[idx]) {
-                    serverLabel.textContent = servers[idx].name;
-                }
+                if (serverLabel && servers[idx]) serverLabel.textContent = servers[idx].name;
                 document.querySelectorAll('.server-item').forEach((el) => {
                     const sIdx = parseInt(el.dataset.serverIndex, 10);
                     const isCurrent = sIdx === idx;
@@ -1089,23 +1198,18 @@ const playerTemplate = `<!DOCTYPE html>
                     el.classList.toggle('active', isCurrent);
                     el.classList.toggle('failed', fails >= 2 && !isCurrent);
                     const badge = el.querySelector('.badge-status');
-                    if (badge) {
-                        badge.textContent = isCurrent ? 'نشط' : (fails >= 2 ? 'بطيء' : 'جاهز');
-                    }
+                    if (badge) badge.textContent = isCurrent ? 'نشط' : (fails >= 2 ? 'بطيء' : 'جاهز');
                 });
             }
 
             function clearStallTimer() {
-                if (stallTimer) {
-                    clearTimeout(stallTimer);
-                    stallTimer = null;
-                }
+                if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
             }
 
             function tryNextServer(reason) {
                 if (servers.length <= 1) {
-                    showToast('إعادة الاتصال بالبث...');
-                    loadServer(currentServerIdx, false);
+                    setLoading(false);
+                    showToast('تعذر الاتصال بالبث — أعد المحاولة');
                     return;
                 }
 
@@ -1115,29 +1219,32 @@ const playerTemplate = `<!DOCTYPE html>
                 let nextIdx = -1;
                 for (let step = 1; step <= servers.length; step++) {
                     const candidate = (currentServerIdx + step) % servers.length;
-                    if ((failedCountByServer.get(candidate) || 0) < 3) {
+                    if ((failedCountByServer.get(candidate) || 0) < 2) {
                         nextIdx = candidate;
                         break;
                     }
                 }
 
                 if (nextIdx === -1) {
-                    // تصفير العداد إذا جُربت كل السيرفرات
+                    // تم تجربة جميع السيرفرات
                     failedCountByServer.clear();
-                    nextIdx = (currentServerIdx + 1) % servers.length;
+                    setLoading(false);
+                    showToast('السيرفرات مشغولة حالياً — جاري إعادة المحاولة...');
+                    setTimeout(() => loadServer(0, false), 2500);
+                    return;
                 }
 
                 showToast(reason || 'جاري التبديل تلقائياً لخادم أسرع...');
                 loadServer(nextIdx, false);
             }
 
-            function startStallWatchdog() {
+            function startStallWatchdog(ms = 8000) {
                 clearStallTimer();
                 stallTimer = setTimeout(() => {
                     if (!video.paused && video.readyState < 3) {
                         tryNextServer('تأخر التحميل — جاري التحويل لسيرفر بديل...');
                     }
-                }, 9500);
+                }, ms);
             }
 
             function attemptAutoplay() {
@@ -1149,9 +1256,7 @@ const playerTemplate = `<!DOCTYPE html>
                     syncVolumeIcons();
                     resetUiTimer();
                 }).catch(() => {
-                    if (!noticeDismissed) {
-                        centerNotice.classList.remove('hidden');
-                    }
+                    if (!noticeDismissed) centerNotice.classList.remove('hidden');
                     syncVolumeIcons();
                 });
             }
@@ -1184,9 +1289,9 @@ const playerTemplate = `<!DOCTYPE html>
                         backBufferLength: 30,
                         maxBufferLength: 18,
                         fragLoadingTimeOut: 12000,
-                        manifestLoadingTimeOut: 12000,
+                        manifestLoadingTimeOut: 10000,
                         fragLoadingMaxRetry: 2,
-                        manifestLoadingMaxRetry: 2
+                        manifestLoadingMaxRetry: 1
                     });
 
                     let fatalMediaRetries = 0;
@@ -1210,10 +1315,11 @@ const playerTemplate = `<!DOCTYPE html>
                             hls.recoverMediaError();
                             return;
                         }
-                        tryNextServer('السيرفر الحالي غير مستقر — يتم التبديل...');
+                        tryNextServer('السيرفر الحالي لا يستجيب — يتم التبديل...');
                     });
+
+                    startStallWatchdog(10000);
                 } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                    // تشغيل أصلي سلس لأجهزة iPhone / iPad / Safari
                     video.src = manifestUrl;
                     video.load();
                     const onMeta = () => {
@@ -1221,7 +1327,7 @@ const playerTemplate = `<!DOCTYPE html>
                         attemptAutoplay();
                     };
                     video.addEventListener('loadedmetadata', onMeta);
-                    startStallWatchdog();
+                    startStallWatchdog(10000);
                 } else {
                     setLoading(true, 'متصفحك لا يدعم تشغيل البث المباشر');
                 }
@@ -1229,11 +1335,10 @@ const playerTemplate = `<!DOCTYPE html>
                 serverModal.classList.remove('open');
             }
 
-            // مراقبة التقطيع التلقائي أثناء التشغيل
             video.addEventListener('waiting', () => {
                 if (!video.paused) {
                     setLoading(true, 'جاري تحسين البث...');
-                    startStallWatchdog();
+                    startStallWatchdog(8500);
                 }
             });
             video.addEventListener('playing', () => {
@@ -1256,7 +1361,6 @@ const playerTemplate = `<!DOCTYPE html>
                 }
             });
 
-            // Controls Wiring
             document.getElementById('playPauseBtn').addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (video.paused) video.play().catch(() => {});
@@ -1290,7 +1394,6 @@ const playerTemplate = `<!DOCTYPE html>
                 });
             });
 
-            // Start first server automatically
             if (servers.length > 0) {
                 loadServer(0, false);
             } else {
@@ -1301,7 +1404,6 @@ const playerTemplate = `<!DOCTYPE html>
 </body>
 </html>`;
 
-// ترجمة القالب مرة واحدة عند الإقلاع لتقليل استهلاك المعالج
 const compiledPlayerTemplate = ejs.compile(playerTemplate, { rmWhitespace: false });
 
 // ==========================================
@@ -1320,7 +1422,6 @@ router.get('/m', async (req, res) => {
             getParsedServers(id_live)
         ]);
 
-        // البحث في القائمة الخام (يُصلح مشكلة اختفاء الاسم في الكود القديم)
         const matchInfo = rawMatches.find((m) => String(m.id_live) === String(id_live)) || {};
         let displayTitle = matchInfo.title || matchInfo.name || '';
         if (!displayTitle && matchInfo.team1 && matchInfo.team2) {
@@ -1341,86 +1442,80 @@ router.get('/m', async (req, res) => {
 
         res.set('Cache-Control', 'no-store');
         res.send(renderedHtml);
-    } catch {
+    } catch (err) {
+        console.error('[GET /m] Error:', err.message);
         res.status(500).send('حدث خطأ أثناء الاتصال بالخادم، يرجى إعادة المحاولة.');
     }
 });
 
 // ==========================================
-// 6. بروكسي ملف M3U8 مع Singleflight + CDN Cache
+// 6. بروكسي ملف M3U8 (يحقن كل الهيدرز + يعالج Redirect + #EXT-X-KEY)
 // ==========================================
 router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
-    const { id, s, tk } = req.query;
-    const srvConfig = serverCache.get(`srv_${id}_${s}`);
-
-    if (!srvConfig || !srvConfig.realUrl) {
-        return res.status(404).send('Server not found');
-    }
-
-    const cacheKey = `m3u8_${id}_${s}`;
-    let rawM3u8 = m3u8Cache.get(cacheKey);
+    const { id, s, tk, url: overrideUrl } = req.query;
 
     try {
-        if (!rawM3u8) {
+        const srvConfig = await getServerConfig(id, s);
+        if (!srvConfig || !srvConfig.realUrl) {
+            return res.status(404).send('Server not found');
+        }
+
+        let targetUrl = srvConfig.realUrl;
+        if (overrideUrl) {
+            const decoded = decodeURIComponent(String(overrideUrl));
+            if (isSafeExternalUrl(decoded)) targetUrl = decoded;
+        }
+
+        const cacheKey = `m3u8_${id}_${s}_${targetUrl}`;
+        let cached = m3u8Cache.get(cacheKey);
+
+        if (!cached) {
             if (activeM3u8Promises.has(cacheKey)) {
-                rawM3u8 = await activeM3u8Promises.get(cacheKey);
+                cached = await activeM3u8Promises.get(cacheKey);
             } else {
+                // حقن جميع الهيدرز المطلوبة في كل طلب للـ M3U8
+                const headers = normalizeHeaders(srvConfig.customHeaders, targetUrl);
                 const promise = axiosInstance
-                    .get(srvConfig.realUrl, {
-                        headers: srvConfig.customHeaders,
+                    .get(targetUrl, {
+                        headers,
                         responseType: 'text',
-                        timeout: 9000
+                        timeout: 10000
                     })
                     .then((response) => {
-                        m3u8Cache.set(cacheKey, response.data);
-                        return response.data;
+                        const finalUrl = response.request?.res?.responseUrl || targetUrl;
+                        const payload = { body: String(response.data), finalUrl };
+                        m3u8Cache.set(cacheKey, payload);
+                        return payload;
                     })
                     .finally(() => {
                         activeM3u8Promises.delete(cacheKey);
                     });
 
                 activeM3u8Promises.set(cacheKey, promise);
-                rawM3u8 = await promise;
+                cached = await promise;
             }
         }
 
-        const baseUrl = srvConfig.realUrl.substring(0, srvConfig.realUrl.lastIndexOf('/') + 1);
-        const lines = String(rawM3u8).split('\n');
-        const modifiedLines = new Array(lines.length);
-
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            const trimmed = line.trim();
-            if (trimmed && !trimmed.startsWith('#')) {
-                let segmentUrl = /^https?:\/\//i.test(trimmed) ? trimmed : baseUrl + trimmed;
-                if (srvConfig.swapKey && srvConfig.swapVal !== null && segmentUrl.includes(srvConfig.swapKey)) {
-                    segmentUrl = segmentUrl.replace(srvConfig.swapKey, srvConfig.swapVal);
-                }
-                modifiedLines[i] = `${req.baseUrl}/proxy/segment.ts?id=${encodeURIComponent(id)}&s=${encodeURIComponent(s)}&tk=${encodeURIComponent(tk)}&url=${encodeURIComponent(segmentUrl)}`;
-            } else {
-                modifiedLines[i] = line;
-            }
-        }
+        const finalBaseUrl = cached.finalUrl.substring(0, cached.finalUrl.lastIndexOf('/') + 1);
+        const rewritten = rewriteM3u8Content(cached.body, finalBaseUrl, srvConfig, req.baseUrl, id, s, tk);
 
         res.set({
             'Content-Type': 'application/vnd.apple.mpegurl',
             'Access-Control-Allow-Origin': '*',
             'Cache-Control': 'public, max-age=1, s-maxage=1'
         });
-        res.send(modifiedLines.join('\n'));
-    } catch {
+        res.send(rewritten);
+    } catch (err) {
+        console.error(`[M3U8 Error] id=${id} s=${s}:`, err.response?.status || err.message);
         res.status(502).send('Playlist Error');
     }
 });
 
 // ==========================================
-// 7. بروكسي قطع الفيديو TS مع كاش مشترك + Request Coalescing
-//    (10,000 مشاهد يشاهدون نفس القطعة = طلب واحد فقط للأصل!)
+// 7. بروكسي قطع الفيديو TS (يحقن كل الهيدرز + كاش مشترك + Singleflight)
 // ==========================================
 router.get('/proxy/segment.ts', verifyStreamAccess, async (req, res) => {
     const { id, s, url } = req.query;
-    const srvConfig = serverCache.get(`srv_${id}_${s}`);
-    if (!srvConfig) return res.status(404).end();
 
     let targetUrl;
     try {
@@ -1435,34 +1530,39 @@ router.get('/proxy/segment.ts', verifyStreamAccess, async (req, res) => {
 
     const segKey = `${id}_${s}_${targetUrl}`;
 
-    // 1. تقديم فوري من الرام إذا كانت القطعة مخزنة
-    const cachedBuf = getSegmentCache(segKey);
-    if (cachedBuf) {
+    // 1. تقديم فوري من الرام
+    const cachedEntry = getSegmentCache(segKey);
+    if (cachedEntry) {
         res.set({
-            'Content-Type': 'video/MP2T',
-            'Content-Length': cachedBuf.length,
+            'Content-Type': cachedEntry.contentType,
+            'Content-Length': cachedEntry.buffer.length,
             'Access-Control-Allow-Origin': '*',
             'Cache-Control': 'public, max-age=10, s-maxage=15, immutable',
             'X-Cache': 'HIT'
         });
-        return res.end(cachedBuf);
+        return res.end(cachedEntry.buffer);
     }
 
-    // 2. دمج الطلبات المتزامنة (Singleflight) لنفس القطعة
     try {
+        const srvConfig = await getServerConfig(id, s);
+        if (!srvConfig) return res.status(404).end();
+
+        // 2. دمج الطلبات المتزامنة (Singleflight) + حقن كل الهيدرز في طلب القطعة
         let promise = activeSegmentPromises.get(segKey);
         if (!promise) {
+            const headers = normalizeHeaders(srvConfig.customHeaders, targetUrl);
             promise = axiosInstance
                 .get(targetUrl, {
-                    headers: srvConfig.customHeaders,
+                    headers,
                     responseType: 'arraybuffer',
-                    timeout: 12000,
+                    timeout: 14000,
                     maxContentLength: MAX_SINGLE_SEGMENT_BYTES * 2
                 })
                 .then((response) => {
-                    const buf = Buffer.from(response.data);
-                    setSegmentCache(segKey, buf);
-                    return buf;
+                    const buffer = Buffer.from(response.data);
+                    const contentType = response.headers?.['content-type'] || 'video/MP2T';
+                    setSegmentCache(segKey, buffer, contentType);
+                    return { buffer, contentType };
                 })
                 .finally(() => {
                     activeSegmentPromises.delete(segKey);
@@ -1471,18 +1571,19 @@ router.get('/proxy/segment.ts', verifyStreamAccess, async (req, res) => {
             activeSegmentPromises.set(segKey, promise);
         }
 
-        const buf = await promise;
+        const entry = await promise;
         if (res.headersSent || req.destroyed) return;
 
         res.set({
-            'Content-Type': 'video/MP2T',
-            'Content-Length': buf.length,
+            'Content-Type': entry.contentType,
+            'Content-Length': entry.buffer.length,
             'Access-Control-Allow-Origin': '*',
             'Cache-Control': 'public, max-age=10, s-maxage=15, immutable',
             'X-Cache': 'MISS'
         });
-        res.end(buf);
-    } catch {
+        res.end(entry.buffer);
+    } catch (err) {
+        console.error(`[SEG Error] id=${id} s=${s}:`, err.response?.status || err.message);
         if (!res.headersSent) {
             res.status(502).end();
         }
