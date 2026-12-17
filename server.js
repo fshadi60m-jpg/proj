@@ -6,13 +6,9 @@ const { wrapper } = require('axios-cookiejar-support');
 const session = require('express-session');
 const path = require('path');
 
-const app = express();
 const router = express.Router();
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-app.use(session({
+router.use(session({
   secret: 'arel-secret-key-2026',
   resave: false,
   saveUninitialized: true
@@ -26,7 +22,7 @@ const QR_CODES = {
   checkout: '803609ec-0e8f-41c7-b4c3-3aad71b6543b'
 };
 
-// الهيدرز الثابتة الخاصة بتطبيق ARELim على الأندرويد
+// الهيدرز الثابتة الخاصة بتطبيق ARELim على الأندرويد (الكوكيز تدار ديناميكياً عبر CookieJar)
 const APP_HEADERS = {
   'Accept': '*/*',
   'Accept-Encoding': 'gzip, deflate, br, zstd',
@@ -57,7 +53,7 @@ function getClient(sessionId) {
   return userJars.get(sessionId);
 }
 
-// عرض الواجهة الرئيسية
+// توجيه تلقائي لإضافة (/) في نهاية الرابط لضمان عمل مسارات api النسبية
 router.get('/', (req, res) => {
   if (!req.originalUrl.endsWith('/')) {
     return res.redirect(301, req.originalUrl + '/');
@@ -164,6 +160,7 @@ router.post('/api/action', async (req, res) => {
     });
 
   } catch (error) {
+    console.error('Action Error:', error.message);
     res.status(500).json({
       success: false,
       message: 'فشل تنفيذ العملية: ' + (error.response?.data?.message || error.message)
@@ -199,168 +196,7 @@ router.get('/api/locations', async (req, res) => {
   }
 });
 
-// 5. جلب الجدول الدراسي الأسبوعي
-router.get('/api/schedule', async (req, res) => {
-  try {
-    if (!req.session.isLoggedIn) {
-      return res.status(401).json({ success: false, message: 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً' });
-    }
-
-    const { client } = getClient(req.sessionID);
-
-    const response = await client.get('https://arelim.arel.edu.tr/student/dersprogrami/0?MID=1002', {
-      headers: {
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-        'Referer': 'https://arelim.arel.edu.tr/student/main',
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'same-origin',
-        'Sec-Fetch-User': '?1',
-        'Upgrade-Insecure-Requests': '1'
-      }
-    });
-
-    const $ = cheerio.load(response.data);
-
-    const daysMap = [
-      { dayIndex: 1, key: 'pztdersler', nameAr: 'الإثنين', nameTr: 'Pazartesi' },
-      { dayIndex: 2, key: 'saldersler', nameAr: 'الثلاثاء', nameTr: 'Salı' },
-      { dayIndex: 3, key: 'cardersler', nameAr: 'الأربعاء', nameTr: 'Çarşamba' },
-      { dayIndex: 4, key: 'perdersler', nameAr: 'الخميس', nameTr: 'Perşembe' },
-      { dayIndex: 5, key: 'cumdersler', nameAr: 'الجمعة', nameTr: 'Cuma' },
-      { dayIndex: 6, key: 'cmtdersler', nameAr: 'السبت', nameTr: 'Cumartesi' },
-      { dayIndex: 0, key: 'pazdersler', nameAr: 'الأحد', nameTr: 'Pazar' }
-    ];
-
-    const schedule = daysMap.map(day => {
-      const lessons = [];
-      $(`#INP_${day.key} .card`).each((_, cardEl) => {
-        const name = $(cardEl).find('.card-title').text().trim();
-        const detailsHtml = $(cardEl).find('.text-muted').html() || '';
-
-        const lines = detailsHtml
-          .split(/<br\s*\/?>/i)
-          .map(line => cheerio.load(line).text().trim())
-          .filter(Boolean);
-
-        const startTimeRaw = lines[2] || '';
-        const endTimeRaw = lines[3] || '';
-        const room = lines[4] || 'غير محدد';
-
-        if (name) {
-          lessons.push({
-            name,
-            start: startTimeRaw.slice(0, 5),
-            end: endTimeRaw.slice(0, 5),
-            room
-          });
-        }
-      });
-
-      lessons.sort((a, b) => a.start.localeCompare(b.start));
-
-      return {
-        ...day,
-        lessons
-      };
-    });
-
-    res.json({ success: true, schedule });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'فشل جلب الجدول الدراسي: ' + error.message });
-  }
-});
-
-// 6. فحص حالة اليوكلما لهذا الأسبوع لكل المواد تلقائياً (جديد)
-router.get('/api/attendance-status', async (req, res) => {
-  try {
-    if (!req.session.isLoggedIn || !req.session.userData) {
-      return res.status(401).json({ success: false, message: 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً' });
-    }
-
-    const { client } = getClient(req.sessionID);
-
-    // الخطوة 1: جلب صفحة Yoklama Durumu لاستخراج معرفات المواد (txt_dersid) ورقم الطالب
-    const pageRes = await client.get('https://arelim.arel.edu.tr/student/yoklamadurumu/0?MID=1017', {
-      headers: {
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Referer': 'https://arelim.arel.edu.tr/student/main',
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'same-origin'
-      }
-    });
-
-    const $ = cheerio.load(pageRes.data);
-    const ogrencino = $('#ogrencino').val() || String(req.session.userData.ogrencino || req.session.userData.usercode);
-
-    const courses = [];
-    $('#derslerim option').each((_, el) => {
-      const id = $(el).attr('value');
-      const name = $(el).text().trim();
-      if (id && id !== '') {
-        courses.push({ id, name });
-      }
-    });
-
-    // الخطوة 2: فحص سجل الحضور (request: 12052) لكل المواد بالتوازي
-    const statuses = await Promise.all(
-      courses.map(async (course) => {
-        try {
-          const apiRes = await client.post('https://arelim.arel.edu.tr/api/restapi', {
-            request: '12052',
-            usercode: String(ogrencino),
-            data: {
-              txt_ogrencino: String(ogrencino),
-              txt_dersid: String(course.id)
-            }
-          }, {
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Referer': 'https://arelim.arel.edu.tr/student/yoklamadurumu/0?MID=1017'
-            }
-          });
-
-          const rows = apiRes.data?.rows;
-          if (!Array.isArray(rows) || rows.length === 0) {
-            return {
-              dersid: course.id,
-              name: course.name,
-              hasData: false
-            };
-          }
-
-          // ترتيب الأسابيع تصاعدياً وأخذ آخر أسبوع (الأسبوع الحالي)
-          const sortedWeeks = [...rows].sort((a, b) => Number(a.hafta) - Number(b.hafta));
-          const latestWeek = sortedWeeks[sortedWeeks.length - 1];
-          const isTaken = latestWeek.yoklamadurum === 'Geldi' || Number(latestWeek.count) > 0;
-
-          return {
-            dersid: course.id,
-            name: latestWeek.dersadi || course.name,
-            hasData: true,
-            currentWeek: latestWeek.hafta,
-            count: Number(latestWeek.count) || 0,
-            status: latestWeek.yoklamadurum, // "Geldi" أو "Gelmedi"
-            isTaken
-          };
-        } catch (err) {
-          return {
-            dersid: course.id,
-            name: course.name,
-            hasData: false
-          };
-        }
-      })
-    );
-
-    res.json({ success: true, ogrencino, statuses });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'فشل فحص حالة اليوكلما: ' + error.message });
-  }
-});
-
-// 7. تسجيل حضور المحاضرة
+// 5. تسجيل حضور المحاضرة
 router.post('/api/yoklama', async (req, res) => {
   try {
     if (!req.session.isLoggedIn || !req.session.userData) {
@@ -423,11 +259,4 @@ router.post('/api/yoklama', async (req, res) => {
   }
 });
 
-// ربط المسار الرئيسي والفرعي
-app.use('/arelim', router);
-app.get('/', (req, res) => res.redirect('/arelim/'));
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}/arelim/`);
-});
+module.exports = router;
