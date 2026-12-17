@@ -589,6 +589,9 @@ const playerTemplate = `<!DOCTYPE html>
         let currentIndex = 0;
         let failoverAttempts = 0;
         let hasStartedPlaying = false;
+        let noticeShownOnce = false;
+        let serverResponded = false;
+        let lastFragAt = 0;
         let stallWatchdog = null;
         let startupWatchdog = null;
         let retryCooldownTimer = null;
@@ -606,23 +609,33 @@ const playerTemplate = `<!DOCTYPE html>
             if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
         }
 
-        // إذا لم يفتح البث أو لم يبدأ فعلياً خلال 3 ثوانٍ (حتى لو أعطى 200 OK)، ينتقل فوراً لسيرفر آخر
-        function armStartupWatchdog(ms = 3000) {
+        // يفحص هل السيرفر رد فعلياً أم لا:
+        // - إذا لم يرد السيرفر نهائياً خلال 3.5 ثانية -> يبدّل فوراً
+        // - إذا رد السيرفر والنت عند المشاهد بطيء -> يعطيه مهلة أطول ولا يبدّل عشوائياً
+        function armStartupWatchdog(ms = 3500) {
             if (startupWatchdog) clearTimeout(startupWatchdog);
             startupWatchdog = setTimeout(() => {
-                if (!hasStartedPlaying) {
-                    tryAutoSwitch(true);
+                if (hasStartedPlaying) return;
+                // إذا كان السيرفر قد استجاب ويجلب قطع الفيديو فعلاً، نعطيه فرصة إضافية لأصحاب النت الضعيف
+                if (serverResponded && (Date.now() - lastFragAt < 8000)) {
+                    armStartupWatchdog(5000);
+                    return;
                 }
+                tryAutoSwitch(true);
             }, ms);
         }
 
-        // إذا فصل أو علّق أثناء المشاهدة لأكثر من 3 ثوانٍ، ينتقل بسلاسة لسيرفر بديل
-        function armStallWatchdog(ms = 3200) {
+        // أثناء المشاهدة: لا يبدّل إلا إذا انقطعت استجابة السيرفر فعلياً لأكثر من 7 ثوانٍ
+        function armStallWatchdog(ms = 7000) {
             clearStallWatchdog();
             stallWatchdog = setTimeout(() => {
-                if (!video.paused && video.readyState < 3) {
-                    tryAutoSwitch(true);
+                if (video.paused || video.readyState >= 3) return;
+                // إذا وصلت قطعة حديثاً (نت بطيء لكن السيرفر يعمل)، ننتظر قليلاً بدل التبديل المزعج
+                if (Date.now() - lastFragAt < 5000) {
+                    armStallWatchdog(4500);
+                    return;
                 }
+                tryAutoSwitch(true);
             }, ms);
         }
 
@@ -684,13 +697,19 @@ const playerTemplate = `<!DOCTYPE html>
         }
 
         video.muted = true;
+        function showNoticeIfFirstTime() {
+            if (!noticeShownOnce && video.muted) {
+                noticeShownOnce = true;
+                centerNotice.style.display = 'flex';
+            }
+        }
         function attemptPlay() {
             video.play().then(() => {
-                centerNotice.style.display = 'flex';
+                showNoticeIfFirstTime();
                 hideLoading();
                 syncVolIcons();
             }).catch(() => {
-                centerNotice.style.display = 'flex';
+                showNoticeIfFirstTime();
                 hideLoading();
                 syncVolIcons();
             });
@@ -699,6 +718,7 @@ const playerTemplate = `<!DOCTYPE html>
         function closeNoticeAndUnmute(e) {
             if (e) e.stopPropagation();
             fireAdOnce();
+            noticeShownOnce = true;
             video.muted = false;
             video.volume = 1;
             centerNotice.style.display = 'none';
@@ -751,6 +771,8 @@ const playerTemplate = `<!DOCTYPE html>
             clearAllWatchdogs();
             const keepFrameVisible = isAutoSwitch && hasStartedPlaying;
             hasStartedPlaying = false;
+            serverResponded = false;
+            lastFragAt = 0;
             currentIndex = serverIndex;
 
             if (!keepFrameVisible) {
@@ -788,14 +810,20 @@ const playerTemplate = `<!DOCTYPE html>
                 hls.loadSource(manifestUrl);
                 hls.attachMedia(video);
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                    serverResponded = true;
+                    lastFragAt = Date.now();
+                    // السيرفر رد فعلاً؛ نمنح مهلة مريحة (8 ثوانٍ) لتحميل أول قطعة حتى للنت الضعيف
+                    armStartupWatchdog(8000);
                     attemptPlay();
                 });
                 hls.on(Hls.Events.FRAG_LOADED, function () {
+                    serverResponded = true;
+                    lastFragAt = Date.now();
                     clearStallWatchdog();
                     serverFailCooldown.delete(serverIndex);
                 });
-                // مهلة 3 ثوانٍ فقط للفتح الفعلي؛ إذا أعطى السيرفر 200 OK بدون فيديو ينتقل فوراً
-                armStartupWatchdog(3000);
+                // فحص أولي: إذا لم يرد السيرفر نهائياً خلال 3.5 ثانية ينتقل فوراً لسيرفر آخر
+                armStartupWatchdog(3500);
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     if (data.fatal) {
                         switch (data.type) {
@@ -813,8 +841,13 @@ const playerTemplate = `<!DOCTYPE html>
                 });
             } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
                 video.src = manifestUrl;
-                video.addEventListener('loadedmetadata', attemptPlay, { once: true });
-                armStartupWatchdog(3000);
+                video.addEventListener('loadedmetadata', () => {
+                    serverResponded = true;
+                    lastFragAt = Date.now();
+                    armStartupWatchdog(8000);
+                    attemptPlay();
+                }, { once: true });
+                armStartupWatchdog(3500);
             }
             document.getElementById('serverPopup').style.display = 'none';
         }
@@ -836,7 +869,7 @@ const playerTemplate = `<!DOCTYPE html>
         });
         video.addEventListener('waiting', () => {
             if (hasStartedPlaying && !video.paused) {
-                armStallWatchdog(3200);
+                armStallWatchdog(7000);
             }
         });
         video.addEventListener('play', () => { pauseIcon.style.display = 'block'; playIcon.style.display = 'none'; resetInactivityTimer(); });
@@ -844,6 +877,8 @@ const playerTemplate = `<!DOCTYPE html>
 
         document.getElementById('muteBtn').addEventListener('click', (e) => {
             e.stopPropagation();
+            noticeShownOnce = true;
+            centerNotice.style.display = 'none';
             video.muted = !video.muted;
             syncVolIcons();
         });
