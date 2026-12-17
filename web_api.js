@@ -590,21 +590,38 @@ const playerTemplate = `<!DOCTYPE html>
         let failoverAttempts = 0;
         let hasStartedPlaying = false;
         let stallWatchdog = null;
+        let startupWatchdog = null;
+        let retryCooldownTimer = null;
+        let serverFailCooldown = new Map();
         let inactivityTimeout;
         let toastTimer;
 
-        function clearStallWatchdog() {
-            if (stallWatchdog) {
-                clearTimeout(stallWatchdog);
-                stallWatchdog = null;
-            }
+        function clearAllWatchdogs() {
+            if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
+            if (startupWatchdog) { clearTimeout(startupWatchdog); startupWatchdog = null; }
+            if (retryCooldownTimer) { clearTimeout(retryCooldownTimer); retryCooldownTimer = null; }
         }
 
-        function armStallWatchdog(ms) {
+        function clearStallWatchdog() {
+            if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
+        }
+
+        // إذا لم يفتح البث أو لم يبدأ فعلياً خلال 3 ثوانٍ (حتى لو أعطى 200 OK)، ينتقل فوراً لسيرفر آخر
+        function armStartupWatchdog(ms = 3000) {
+            if (startupWatchdog) clearTimeout(startupWatchdog);
+            startupWatchdog = setTimeout(() => {
+                if (!hasStartedPlaying) {
+                    tryAutoSwitch(true);
+                }
+            }, ms);
+        }
+
+        // إذا فصل أو علّق أثناء المشاهدة لأكثر من 3 ثوانٍ، ينتقل بسلاسة لسيرفر بديل
+        function armStallWatchdog(ms = 3200) {
             clearStallWatchdog();
             stallWatchdog = setTimeout(() => {
                 if (!video.paused && video.readyState < 3) {
-                    tryAutoSwitch();
+                    tryAutoSwitch(true);
                 }
             }, ms);
         }
@@ -692,23 +709,53 @@ const playerTemplate = `<!DOCTYPE html>
         document.getElementById('noticeCloseX').addEventListener('click', closeNoticeAndUnmute);
         document.getElementById('noticeActionBtn').addEventListener('click', closeNoticeAndUnmute);
 
-        function tryAutoSwitch() {
-            if (totalServers <= 1 || failoverAttempts >= totalServers) {
+        function pickNextHealthyServer() {
+            const now = Date.now();
+            for (let step = 1; step < totalServers; step++) {
+                const candidate = (currentIndex + step) % totalServers;
+                const failAt = serverFailCooldown.get(candidate) || 0;
+                if (now - failAt > 20000) return candidate;
+            }
+            return (currentIndex + 1) % totalServers;
+        }
+
+        function tryAutoSwitch(silent = false) {
+            clearAllWatchdogs();
+            serverFailCooldown.set(currentIndex, Date.now());
+
+            if (totalServers <= 1) {
                 hideLoading();
                 return;
             }
+
+            if (failoverAttempts >= totalServers) {
+                // بعد تجربة جميع السيرفرات، انتظر قليلاً ثم أعد الدورة بهدوء بدون ضغط على السيرفر
+                failoverAttempts = 0;
+                retryCooldownTimer = setTimeout(() => {
+                    const nextIdx = pickNextHealthyServer();
+                    changeServer(nextIdx, document.querySelector('.server-item[data-idx="' + nextIdx + '"]'), true);
+                }, 4000);
+                return;
+            }
+
             failoverAttempts++;
-            const nextIdx = (currentIndex + 1) % totalServers;
-            showToast('جاري التبديل تلقائياً لخادم آخر...');
-            changeServer(nextIdx, document.querySelector('.server-item[data-idx="' + nextIdx + '"]'));
+            const nextIdx = pickNextHealthyServer();
+            if (silent && hasStartedPlaying) {
+                showToast('جاري تحسين الجودة تلقائياً...');
+            }
+            changeServer(nextIdx, document.querySelector('.server-item[data-idx="' + nextIdx + '"]'), silent);
         }
 
-        // نفس منطق changeServer الأصلي تماماً مع إضافة التبديل التلقائي عند الفشل
-        function changeServer(serverIndex, element = null) {
-            clearStallWatchdog();
+        // نفس منطق changeServer الأصلي مع تبديل سريع (3 ثوانٍ) وسلس كأنه تغيير جودة
+        function changeServer(serverIndex, element = null, isAutoSwitch = false) {
+            clearAllWatchdogs();
+            const keepFrameVisible = isAutoSwitch && hasStartedPlaying;
             hasStartedPlaying = false;
             currentIndex = serverIndex;
-            showLoading('جاري الاتصال بالبث...');
+
+            if (!keepFrameVisible) {
+                showLoading('جاري الاتصال بالبث...');
+            }
 
             if (element) {
                 document.querySelectorAll('.server-item').forEach(el => el.classList.remove('active'));
@@ -733,31 +780,33 @@ const playerTemplate = `<!DOCTYPE html>
                     backBufferLength: 30,
                     maxBufferHole: 0.5,
                     highBufferWatchdogPeriod: 2,
-                    fragLoadingTimeOut: 12000,
-                    manifestLoadingTimeOut: 8000,
-                    fragLoadingMaxRetry: 2,
-                    manifestLoadingMaxRetry: 1
+                    fragLoadingTimeOut: 4500,
+                    manifestLoadingTimeOut: 3200,
+                    fragLoadingMaxRetry: 1,
+                    manifestLoadingMaxRetry: 0
                 });
                 hls.loadSource(manifestUrl);
                 hls.attachMedia(video);
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
-                    failoverAttempts = 0;
                     attemptPlay();
                 });
                 hls.on(Hls.Events.FRAG_LOADED, function () {
                     clearStallWatchdog();
+                    serverFailCooldown.delete(serverIndex);
                 });
+                // مهلة 3 ثوانٍ فقط للفتح الفعلي؛ إذا أعطى السيرفر 200 OK بدون فيديو ينتقل فوراً
+                armStartupWatchdog(3000);
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     if (data.fatal) {
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
-                                tryAutoSwitch();
+                                tryAutoSwitch(true);
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
                                 hls.recoverMediaError();
                                 break;
                             default:
-                                tryAutoSwitch();
+                                tryAutoSwitch(true);
                                 break;
                         }
                     }
@@ -765,6 +814,7 @@ const playerTemplate = `<!DOCTYPE html>
             } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
                 video.src = manifestUrl;
                 video.addEventListener('loadedmetadata', attemptPlay, { once: true });
+                armStartupWatchdog(3000);
             }
             document.getElementById('serverPopup').style.display = 'none';
         }
@@ -777,7 +827,8 @@ const playerTemplate = `<!DOCTYPE html>
         playPauseBtn.addEventListener('click', (e) => { e.stopPropagation(); video.paused ? video.play() : video.pause(); });
         video.addEventListener('playing', () => {
             hasStartedPlaying = true;
-            clearStallWatchdog();
+            failoverAttempts = 0;
+            clearAllWatchdogs();
             hideLoading();
             pauseIcon.style.display = 'block';
             playIcon.style.display = 'none';
@@ -785,7 +836,7 @@ const playerTemplate = `<!DOCTYPE html>
         });
         video.addEventListener('waiting', () => {
             if (hasStartedPlaying && !video.paused) {
-                armStallWatchdog(10000);
+                armStallWatchdog(3200);
             }
         });
         video.addEventListener('play', () => { pauseIcon.style.display = 'block'; playIcon.style.display = 'none'; resetInactivityTimer(); });
