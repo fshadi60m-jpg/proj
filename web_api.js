@@ -1,5 +1,5 @@
 const express = require('express');
-const router = express.Router(); 
+const router = express.Router();
 const axios = require('axios');
 const NodeCache = require('node-cache');
 const ejs = require('ejs');
@@ -7,384 +7,260 @@ const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
 
-// استخدام Keep-Alive
-const axiosInstance = axios.create({
-    httpAgent: new http.Agent({ keepAlive: true }),
-    httpsAgent: new https.Agent({ keepAlive: true })
+// ==========================================
+// 1. إعدادات الأداء العالي (10,000+ مشاهد متزامن)
+// ==========================================
+const TOKEN_SECRET = process.env.STREAM_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+const TOKEN_TTL_SEC = 14400; // 4 ساعات
+
+// وكلاء HTTP/HTTPS مع Keep-Alive وتجمعات اتصالات كبيرة
+const httpAgent = new http.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30000,
+    maxSockets: 512,
+    maxFreeSockets: 128,
+    timeout: 15000,
+    scheduling: 'lifo'
 });
 
-// إعدادات الكاش
-const matchesCache = new NodeCache({ stdTTL: 60 });
-const serverCache = new NodeCache({ stdTTL: 3600 });
-const tokenCache = new NodeCache({ stdTTL: 14400, checkperiod: 600 });
-const m3u8Cache = new NodeCache({ stdTTL: 2 });
-const activeM3u8Requests = new Map(); 
+const httpsAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30000,
+    maxSockets: 512,
+    maxFreeSockets: 128,
+    timeout: 15000,
+    scheduling: 'lifo'
+});
 
-// ميدل وير خاص فقط بهذا الموجه لفرض السماح بتضمين iframe
+const axiosInstance = axios.create({
+    httpAgent,
+    httpsAgent,
+    maxRedirects: 4,
+    decompress: true
+});
+
+// كاش سريع بدون استنساخ الكائنات (useClones: false = أسرع بـ 5x ويوفر الرام)
+const matchesCache = new NodeCache({ stdTTL: 45, checkperiod: 30, useClones: false, maxKeys: 10 });
+const serverCache = new NodeCache({ stdTTL: 1800, checkperiod: 120, useClones: false, maxKeys: 500 });
+const m3u8Cache = new NodeCache({ stdTTL: 2, checkperiod: 5, useClones: false, maxKeys: 400 });
+
+// كاش LRU محدود الحجم لقطع الفيديو TS (يحمي السيرفر من انهيار الرام تحت الضغط)
+const SEGMENT_TTL_MS = 10000; // 10 ثوانٍ
+const MAX_SEGMENT_CACHE_BYTES = 180 * 1024 * 1024; // 180 MB كحد أقصى للرام
+const MAX_SINGLE_SEGMENT_BYTES = 6 * 1024 * 1024; // لا تخزن قطعة أكبر من 6 MB
+const segmentCache = new Map(); // key -> { buffer, expiresAt, size }
+let segmentCacheBytes = 0;
+
+// منع تكرار الطلبات المتزامنة (Request Coalescing / Singleflight)
+let activeMatchesPromise = null;
+const activeServerPromises = new Map();
+const activeM3u8Promises = new Map();
+const activeSegmentPromises = new Map();
+
+// تنظيف دوري لكاش الـ TS
+setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of segmentCache.entries()) {
+        if (entry.expiresAt <= now) {
+            segmentCacheBytes -= entry.size;
+            segmentCache.delete(key);
+        }
+    }
+    if (segmentCacheBytes < 0) segmentCacheBytes = 0;
+}, 5000).unref();
+
+function setSegmentCache(key, buffer) {
+    const size = buffer.length;
+    if (size === 0 || size > MAX_SINGLE_SEGMENT_BYTES) return;
+
+    // إزالة القديم عند الوصول للحد الأقصى للرام
+    while (segmentCacheBytes + size > MAX_SEGMENT_CACHE_BYTES && segmentCache.size > 0) {
+        const oldestKey = segmentCache.keys().next().value;
+        const oldest = segmentCache.get(oldestKey);
+        if (oldest) segmentCacheBytes -= oldest.size;
+        segmentCache.delete(oldestKey);
+    }
+
+    if (segmentCache.has(key)) {
+        const prev = segmentCache.get(key);
+        segmentCacheBytes -= prev.size;
+        segmentCache.delete(key);
+    }
+
+    segmentCache.set(key, {
+        buffer,
+        size,
+        expiresAt: Date.now() + SEGMENT_TTL_MS
+    });
+    segmentCacheBytes += size;
+}
+
+function getSegmentCache(key) {
+    const entry = segmentCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+        segmentCacheBytes -= entry.size;
+        segmentCache.delete(key);
+        return null;
+    }
+    return entry.buffer;
+}
+
+// السماح بتضمين iframe مع تعطيل هيدر الحماية من التضمين
 router.use((req, res, next) => {
     res.removeHeader('X-Frame-Options');
-    res.setHeader('Content-Security-Policy', "frame-ancestors *");
+    res.setHeader('Content-Security-Policy', 'frame-ancestors *');
     next();
 });
 
-const encodeId = (id) => Buffer.from(id).toString('base64');
-const decodeId = (encoded) => Buffer.from(encoded, 'base64').toString('utf-8');
+// ==========================================
+// 2. دوال مساعدة آمنة وسريعة
+// ==========================================
+const encodeId = (id) => Buffer.from(String(id), 'utf-8').toString('base64url');
+const decodeId = (encoded) => {
+    const str = String(encoded || '').trim();
+    if (!str) return '';
+    // دعم base64 العادي و base64url
+    const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
+    return Buffer.from(normalized, 'base64').toString('utf-8');
+};
 
 const getClientIp = (req) => {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (cfIp) return String(cfIp).trim();
     const forwarded = req.headers['x-forwarded-for'];
-    return forwarded ? forwarded.split(',')[0].trim() : req.socket.remoteAddress;
+    if (forwarded) return String(forwarded).split(',')[0].trim();
+    return req.socket?.remoteAddress || '0.0.0.0';
 };
 
+const getProtocol = (req) => {
+    const proto = req.headers['x-forwarded-proto'];
+    if (proto) return String(proto).split(',')[0].trim();
+    return req.protocol || 'https';
+};
+
+// توكن HMAC بدون حالة (Zero RAM! يعمل حتى مع PM2 Cluster وملايين الطلبات)
 const generateSecureToken = (ip) => {
-    const token = crypto.randomBytes(16).toString('hex');
-    tokenCache.set(token, ip);
-    return token;
+    const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SEC;
+    const payload = `${ip}.${exp}`;
+    const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url').slice(0, 22);
+    return `${exp}.${sig}`;
 };
 
-async function fetchWithFallback(path) {
+const verifySecureToken = (token, ip) => {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [expStr, sig] = parts;
+    const exp = parseInt(expStr, 10);
+    if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+
+    const payload = `${ip}.${exp}`;
+    const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url').slice(0, 22);
     try {
-        return await axiosInstance.get(`https://pc.ytvplus.buzz${path}`, { timeout: 8000 });
-    } catch (error) {
-        console.log(`Primary API failed for ${path}, trying fallback...`);
-        return await axiosInstance.get(`https://mob.ytvplus.buzz${path}`, { timeout: 8000 });
+        const a = Buffer.from(sig);
+        const b = Buffer.from(expected);
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
+    } catch {
+        return false;
+    }
+};
+
+// التحقق من أمان رابط الـ segment (منع SSRF / الروابط الداخلية)
+function isSafeExternalUrl(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+        const h = parsed.hostname.toLowerCase();
+        if (
+            h === 'localhost' ||
+            h === '127.0.0.1' ||
+            h === '::1' ||
+            h.startsWith('10.') ||
+            h.startsWith('192.168.') ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+            h === '169.254.169.254'
+        ) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
     }
 }
 
-// === نظام حماية الستريم الصارم ===
-const verifyStreamAccess = (req, res, next) => {
-    const { tk } = req.query;
-    const clientIp = getClientIp(req);
-    const cachedIp = tokenCache.get(tk);
-    
-    // 1. فحص صحة التوكن وارتباطه بالـ IP
-    if (!tk || !cachedIp || cachedIp !== clientIp) {
-        return res.status(403).send("Access Denied. Invalid or stolen token.");
+async function fetchWithFallback(path, timeout = 7000) {
+    const hosts = ['https://pc.ytvplus.buzz', 'https://mob.ytvplus.buzz'];
+    let lastError = null;
+    for (const host of hosts) {
+        try {
+            return await axiosInstance.get(`${host}${path}`, { timeout });
+        } catch (err) {
+            lastError = err;
+        }
     }
+    throw lastError || new Error('Upstream API unavailable');
+}
 
-    const referer = req.headers.referer || req.headers.origin || '';
-    const host = req.get('host');
-    const userAgent = req.headers['user-agent'] || '';
+// جلب المباريات الخام مع Singleflight + Cache
+async function getRawMatches() {
+    const cached = matchesCache.get('raw_matches');
+    if (cached) return cached;
 
-    // 2. حماية الـ Referer الصارمة (لمنع نسخ الرابط وفتحه خارج المشغل)
-    const isApple = /iPhone|iPad|iPod|AppleCoreMedia/i.test(userAgent);
-    
-    // إذا لم يكن هناك Referer (تم لصق الرابط مباشرة) وليس جهاز آيفون، يتم حظره
-    if (!referer && !isApple) {
-        return res.status(403).send("Direct Access Not Allowed.");
-    }
+    if (activeMatchesPromise) return activeMatchesPromise;
 
-    // إذا كان هناك Referer، يجب أن يكون من نفس سيرفرنا (السماح لـ iframe داخل المواقع الأخرى بالعمل لأن الـ iframe يعتبر السيرفر الخاص بنا هو الـ origin)
-    if (referer && !referer.includes(host)) {
-        return res.status(403).send("Hotlinking Not Allowed.");
-    }
-
-    next();
-};
-
-// ==========================================
-// 1. مسار الـ API (تصفية المباريات)
-// ==========================================
-router.get('/', async (req, res) => {
-    try {
-        let matches = matchesCache.get('all_matches');
-        
-        if (!matches) {
-            const response = await fetchWithFallback('/ytvplus/mach');
-            matches = response.data.map(match => {
-                const encodedId = encodeId(match.id_live);
-                const cleanedMatch = {
-                    ...match,
-                    player_url: `https://${req.get('host')}${req.baseUrl}/m?v=${encodedId}`
-                };
-                delete cleanedMatch.id_live;
-                delete cleanedMatch.date;
-                return cleanedMatch;
-            });
-            matchesCache.set('all_matches', matches);
-        }
-
-        res.json({ status: "success", cached: matchesCache.getTtl('all_matches') > 0, total: matches.length, data: matches });
-    } catch (error) {
-        res.status(500).json({ status: "error", message: "حدث خطأ أثناء جلب المباريات" });
-    }
-});
-
-// ==========================================
-// 2. واجهة المشغل
-// ==========================================
-const playerTemplate = `
-<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title><%= displayTitle %> - بث مباشر</title>
-    <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
-    <style>
-- { box-sizing: border-box; margin: 0; padding: 0; }
-        body, html { height: 100%; width: 100%; background-color: #000; font-family: 'Tajawal', sans-serif; overflow: hidden; display: flex; justify-content: center; align-items: center; }
-        .player-container { position: relative; width: 100%; height: 100%; max-width: 1200px; max-height: 800px; background-color: #000; overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none; }
-        .loading-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.85); backdrop-filter: blur(10px); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 25; transition: opacity 0.3s ease; pointer-events: auto; }
-        .spinner { width: 50px; height: 50px; border: 4px solid rgba(255, 255, 255, 0.1); border-top: 4px solid #5c4dff; border-radius: 50%; animation: spin 0.8s linear infinite; margin-bottom: 12px; }
-        .loading-text { color: #fff; font-size: 15px; font-weight: 500; }
-        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-        .unmute-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.4); z-index: 20; display: none; flex-direction: column; justify-content: center; align-items: center; cursor: pointer; backdrop-filter: blur(2px); }
-        .unmute-btn { background: rgba(92, 77, 255, 0.9); border-radius: 50%; width: 70px; height: 70px; display: flex; justify-content: center; align-items: center; margin-bottom: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); transition: transform 0.2s; animation: pulse 2s infinite; }
-        .unmute-overlay:hover .unmute-btn { transform: scale(1.1); }
-        .unmute-text { color: white; font-weight: 700; font-size: 16px; text-shadow: 0 2px 4px rgba(0,0,0,0.8); }
-        #video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; z-index: 2; }
-        .glass-bar { position: absolute; left: 50%; transform: translateX(-50%); z-index: 10; height: 58px; background: rgba(20, 22, 32, 0.78); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-radius: 14px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5); border: 1px solid rgba(255, 255, 255, 0.08); transition: opacity 0.4s ease, transform 0.4s ease, display 0.2s ease; }
-        .glass-bar.title-bar { width: 95%; max-width: 980px; height: 68px; top: 25px; }
-        .glass-bar.controls-bar { width: 86%; max-width: 820px; bottom: 25px; }
-        .player-container.hide-ui { cursor: none; }
-        .player-container.hide-ui .glass-bar { opacity: 0; pointer-events: none; }
-        .player-container.hide-ui .glass-bar.title-bar { transform: translate(-50%, -15px); }
-        .player-container.hide-ui .glass-bar.controls-bar { transform: translate(-50%, 15px); }
-        .logo-text { color: #ffffff; font-size: 17px; font-weight: 700; text-decoration: none; cursor: pointer; transition: color 0.2s; }
-        .logo-text:hover { color: #5c4dff; }
-        .video-title { color: #e5e7eb; font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65%; text-align: right; }
-        .left-controls { display: flex; align-items: center; gap: 8px; width: 100px; }
-        .live-dot { width: 8px; height: 8px; background-color: #ff3b30; border-radius: 50%; box-shadow: 0 0 8px rgba(255, 59, 48, 0.8); animation: pulse 2s infinite; }
-        @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(92, 77, 255, 0.7); } 70% { box-shadow: 0 0 0 15px rgba(92, 77, 255, 0); } 100% { box-shadow: 0 0 0 0 rgba(92, 77, 255, 0); } }
-        .live-text { color: #ffffff; font-size: 13px; font-weight: 700; text-transform: uppercase; }
-        .center-controls { position: absolute; left: 50%; transform: translateX(-50%); display: flex; justify-content: center; align-items: center; }
-        .play-pause-btn { width: 44px; height: 44px; background-color: #5c4dff; border: none; border-radius: 50%; display: flex; justify-content: center; align-items: center; cursor: pointer; transition: transform 0.2s ease, background-color 0.2s; box-shadow: 0 4px 12px rgba(92, 77, 255, 0.4); }
-        .play-pause-icon { fill: #ffffff; width: 18px; height: 18px; }
-        .right-controls { display: flex; align-items: center; gap: 18px; width: 130px; justify-content: flex-end; }
-        .control-icon-btn { background: none; border: none; cursor: pointer; display: flex; justify-content: center; align-items: center; opacity: 0.8; transition: opacity 0.2s, transform 0.2s; }
-        .icon-svg { fill: #d1d5db; width: 20px; height: 20px; }
-        .server-popup { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 90%; max-width: 340px; background: rgba(20, 22, 35, 0.96); backdrop-filter: blur(16px); border-radius: 16px; border: 1px solid rgba(255, 255, 255, 0.12); color: white; z-index: 100; padding: 20px; }
-        .popup-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); padding-bottom: 10px; }
-        .popup-title { display: flex; flex-direction: column; }
-        .popup-title .en { font-size: 11px; color: #9ca3af; text-transform: uppercase; }
-        .popup-title .ar { font-size: 14px; font-weight: 700; margin-top: 2px; }
-        .close-server-popup { background: none; border: none; color: #9ca3af; font-size: 20px; cursor: pointer; }
-        .server-list { display: flex; flex-direction: column; gap: 6px; max-height: 250px; overflow-y: auto; }
-        .server-item { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 10px; cursor: pointer; }
-        .server-item.active { background-color: rgba(92, 77, 255, 0.3); border: 1px solid rgba(92, 77, 255, 0.4); }
-        .server-info { display: flex; flex-direction: column; }
-        .server-info .en { font-size: 13px; font-weight: 500; }
-        .check-icon { width: 18px; height: 18px; fill: #5c4dff; display: none; }
-        .signal-icon { width: 16px; height: 16px; fill: #9ca3af; }
-        .server-item.active .check-icon { display: block; }
-        .server-item.active .signal-icon { display: none; }
-        .modal { display: none; position: fixed; z-index: 150; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.8); justify-content: center; align-items: center; backdrop-filter: blur(8px); }
-        .modal-content { background-color: rgba(25, 27, 40, 0.95); border-radius: 16px; padding: 24px; width: 90%; max-width: 500px; border: 1px solid rgba(255, 255, 255, 0.1); color: white; display: flex; flex-direction: column; gap: 16px; }
-        .modal-header { display: flex; justify-content: space-between; align-items: center; }
-        .modal-header h2 { font-size: 18px; font-weight: 700; }
-        .close-modal { background: none; border: none; color: #d1d5db; font-size: 22px; cursor: pointer; }
-        #embedCodeArea { background-color: rgba(0,0,0,0.4); border: 1px solid rgba(255, 255, 255, 0.1); color: #a78bfa; font-family: monospace; padding: 12px; border-radius: 8px; resize: none; width: 100%; height: 100px; font-size: 12px; direction: ltr; }
-        #copyEmbedBtn { background-color: #5c4dff; color: white; border: none; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 14px; transition: background-color 0.2s; }
-        #copyEmbedBtn:hover { background-color: #4a3be0; }
-        @media (max-width: 768px) { .glass-bar.title-bar { width: 96%; padding: 0 16px; top: 15px; } .glass-bar.controls-bar { width: 92%; padding: 0 16px; bottom: 15px; } .video-title { font-size: 13px; max-width: 50%; } }
-    </style>
-</head>
-<body>
-    <div class="player-container" id="playerContainer">
-        <div id="loadingOverlay" class="loading-overlay"><div class="spinner"></div><div class="loading-text">جاري الاتصال بالبث...</div></div>
-        <div id="unmuteOverlay" class="unmute-overlay"><div class="unmute-btn"><svg viewBox="0 0 24 24" width="36" height="36" fill="white"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg></div><span class="unmute-text">انقر لتشغيل الصوت</span></div>
-        <video id="video" playsinline webkit-playsinline autoplay muted></video>
-        
-        <!-- تعديل الشعار ليكون رابط + تعديل العنوان -->
-        <div class="glass-bar title-bar" id="titleBar">
-            <a href="https://ytvplus.buzz/" target="_blank" class="logo-text">ياسين Tv بلس</a>
-            <div class="video-title" dir="rtl"><%= displayTitle %></div>
-        </div>
-        
-        <div id="serverPopup" class="server-popup">
-            <div class="popup-header"><div class="popup-title"><span class="ar" dir="rtl">اختر الخادم</span></div><button class="close-server-popup" id="closeServerPopup">&times;</button></div>
-            <div class="server-list">
-                <% servers.forEach(function(server, i) { %>
-                    <div class="server-item <%= i === 0 ? 'active' : '' %>" onclick="changeServer(<%= server.index %>, this)">
-                        <div class="server-info"><span class="en"><%= server.name %></span></div>
-                        <svg class="check-icon" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-                        <svg class="signal-icon" viewBox="0 0 24 24"><path d="M12 11c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 2c0-3.31-2.69-6-6-6s-6 2.69-6 6c0 2.22 1.21 4.15 3 5.19l1-1.74c-1.19-.7-2-1.97-2-3.45 0-2.21 1.79-4 4-4s4 1.79 4 4c0 1.48-.81 2.75-2 3.45l1 1.74c1.79-1.04 3-2.97 3-5.19Z"/></svg>
-                    </div>
-                <% }); %>
-            </div>
-        </div>
-        
-        <div class="glass-bar controls-bar" id="controlsBar">
-            <div class="left-controls"><div class="live-dot"></div><span class="live-text">LIVE</span></div>
-            <div class="center-controls">
-                <button class="play-pause-btn" id="playPauseBtn">
-                    <svg class="play-pause-icon" id="pauseIcon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
-                    <svg class="play-pause-icon" id="playIcon" style="display: none;" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"></path></svg>
-                </button>
-            </div>
-            <div class="right-controls">
-                <button class="control-icon-btn" id="embedBtn"><svg class="icon-svg" viewBox="0 0 24 24"><path d="M8.293 6.293a1 1 0 0 1 1.414 0L14.414 11H19a1 1 0 0 1 0 2h-4.586l-4.707 4.707a1 1 0 0 1-1.414-1.414L11.586 13H5a1 1 0 0 1 0-2h6.586L8.293 7.707a1 1 0 0 1 0-1.414z"/><path d="M19 19a1 1 0 1 1-2 0V5a1 1 0 0 1 2 0v14z"/></svg></button>
-                <button class="control-icon-btn" id="settingsBtn"><svg class="icon-svg" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
-                <button class="control-icon-btn" id="fullscreenBtn"><svg class="icon-svg" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg></button>
-            </div>
-        </div>
-    </div>
-
-    <div id="embedModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header"><h2>Embed Code / كود التضمين</h2><button class="close-modal" id="closeEmbedModal">&times;</button></div>
-            <textarea id="embedCodeArea" readonly><iframe src="<%= fullUrl %>" width="100%" height="500" frameborder="0" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe></textarea>
-            <button id="copyEmbedBtn">Copy Code / نسخ الكود</button>
-        </div>
-    </div>
-
-    <script>
-        const video = document.getElementById('video');
-        const playerContainer = document.getElementById('playerContainer');
-        const unmuteOverlay = document.getElementById('unmuteOverlay');
-        const id_live = "<%= id_live %>";
-        const token = "<%= token %>";
-        const baseUrl = "<%= baseUrl %>";
-        let hls = null;
-        let inactivityTimeout;
-
-        function resetInactivityTimer() {
-            playerContainer.classList.remove('hide-ui');
-            clearTimeout(inactivityTimeout);
-            inactivityTimeout = setTimeout(() => {
-                if (!video.paused && document.getElementById('serverPopup').style.display !== 'block') {
-                    playerContainer.classList.add('hide-ui');
-                }
-            }, 3000);
-        }
-        playerContainer.addEventListener('mousemove', resetInactivityTimer);
-        playerContainer.addEventListener('touchstart', resetInactivityTimer);
-
-        playerContainer.addEventListener('dblclick', (e) => { e.stopPropagation(); toggleFullscreen(); });
-
-        function toggleFullscreen() {
-            if (!document.fullscreenElement && !document.webkitFullscreenElement) {
-                if (playerContainer.requestFullscreen) playerContainer.requestFullscreen();
-                else if (playerContainer.webkitRequestFullscreen) playerContainer.webkitRequestFullscreen();
-            } else {
-                if (document.exitFullscreen) document.exitFullscreen();
-                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-            }
-        }
-
-        function showLoading() { document.getElementById('loadingOverlay').style.opacity = '1'; document.getElementById('loadingOverlay').style.pointerEvents = 'auto'; }
-        function hideLoading() { document.getElementById('loadingOverlay').style.opacity = '0'; document.getElementById('loadingOverlay').style.pointerEvents = 'none'; }
-
-        video.muted = true;
-        function attemptPlay() {
-            video.play().then(() => { 
-                unmuteOverlay.style.display = 'flex'; 
-                hideLoading(); 
-            }).catch(() => { hideLoading(); });
-        }
-
-        unmuteOverlay.addEventListener('click', (e) => { e.stopPropagation(); video.muted = false; unmuteOverlay.style.display = 'none'; });
-
-        function changeServer(serverIndex, element = null) {
-            showLoading();
-            if(element) {
-                document.querySelectorAll('.server-item').forEach(el => el.classList.remove('active'));
-                element.classList.add('active');
-            }
-
-            const manifestUrl = \`\${baseUrl}/proxy/playlist.m3u8?id=\${id_live}&s=\${serverIndex}&tk=\${token}\`;
-
-            if (hls) { hls.destroy(); hls = null; }
-            
-            if (Hls.isSupported()) {
-                hls = new Hls({ 
-                    enableWorker: true, lowLatencyMode: true, liveSyncDurationCount: 3, 
-                    liveMaxLatencyDurationCount: 5, backBufferLength: 60, fragLoadingTimeOut: 15000, manifestLoadingTimeOut: 15000 
-                }); 
-                hls.loadSource(manifestUrl); 
-                hls.attachMedia(video);
-                hls.on(Hls.Events.MANIFEST_PARSED, attemptPlay);
-                hls.on(Hls.Events.ERROR, function (event, data) {
-                    if (data.fatal) {
-                        switch (data.type) {
-                            case Hls.ErrorTypes.NETWORK_ERROR: hls.startLoad(); break;
-                            case Hls.ErrorTypes.MEDIA_ERROR: hls.recoverMediaError(); break;
-                            default: hls.destroy(); break;
-                        }
-                    }
-                });
-            } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                video.src = manifestUrl; 
-                video.addEventListener('loadedmetadata', attemptPlay);
-            }
-            document.getElementById('serverPopup').style.display = 'none';
-        }
-
-        <% if (servers.length > 0) { %> changeServer(0); <% } %>
-
-        const playPauseBtn = document.getElementById('playPauseBtn');
-        const pauseIcon = document.getElementById('pauseIcon');
-        const playIcon = document.getElementById('playIcon');
-
-        playPauseBtn.addEventListener('click', (e) => { e.stopPropagation(); video.paused ? video.play() : video.pause(); });
-        video.addEventListener('play', () => { pauseIcon.style.display = 'block'; playIcon.style.display = 'none'; resetInactivityTimer(); });
-        video.addEventListener('pause', () => { pauseIcon.style.display = 'none'; playIcon.style.display = 'block'; playerContainer.classList.remove('hide-ui'); clearTimeout(inactivityTimeout); });
-
-        document.getElementById('fullscreenBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleFullscreen(); });
-
-        const serverPopup = document.getElementById('serverPopup');
-        document.getElementById('settingsBtn').addEventListener('click', (e) => { e.stopPropagation(); serverPopup.style.display = serverPopup.style.display === 'block' ? 'none' : 'block'; });
-        document.getElementById('closeServerPopup').addEventListener('click', () => serverPopup.style.display = 'none');
-
-        const embedModal = document.getElementById('embedModal');
-        document.getElementById('embedBtn').addEventListener('click', () => embedModal.style.display = 'flex');
-        document.getElementById('closeEmbedModal').addEventListener('click', () => embedModal.style.display = 'none');
-        document.getElementById('copyEmbedBtn').addEventListener('click', () => {
-            document.getElementById('embedCodeArea').select(); 
-            document.execCommand('copy'); 
-            alert('تم نسخ كود التضمين!'); 
-            embedModal.style.display = 'none';
+    activeMatchesPromise = fetchWithFallback('/ytvplus/mach')
+        .then((response) => {
+            const list = Array.isArray(response.data) ? response.data : [];
+            matchesCache.set('raw_matches', list);
+            return list;
+        })
+        .finally(() => {
+            activeMatchesPromise = null;
         });
-    </script>
-</body>
-</html>
-`;
 
-// ==========================================
-// 3. مسار المشغل الرئيسي
-// ==========================================
-router.get('/m', async (req, res) => {
-    try {
-        const encodedId = req.query.v;
-        if (!encodedId) return res.status(400).send("لم تبدأ المباراه بعد");
+    return activeMatchesPromise;
+}
 
-        const id_live = decodeId(encodedId);
+// جلب السيرفرات لمباراة مع Singleflight + Cache
+async function getParsedServers(id_live) {
+    const cacheKey = `servers_${id_live}`;
+    const cached = serverCache.get(cacheKey);
+    if (cached) return cached;
 
-        let matches = matchesCache.get('all_matches');
-        if (!matches) {
-            const matchRes = await fetchWithFallback('/ytvplus/mach');
-            matches = matchRes.data;
-        }
-        
-        // جلب اسم المباراة الحقيقي 
-        const matchInfo = matches.find(m => m.id_live === id_live) || {};
-        
-        // استخراج العنوان سواء كان مسجل في title أو name أو كفريقين
-        let displayTitle = matchInfo.title || matchInfo.name || "بث مباشر";
-        if (matchInfo.team1 && matchInfo.team2 && displayTitle === "بث مباشر") {
-            displayTitle = `${matchInfo.team1} x ${matchInfo.team2}`;
-        }
+    if (activeServerPromises.has(id_live)) {
+        return activeServerPromises.get(id_live);
+    }
 
-        let parsedServers = serverCache.get(`servers_${id_live}`);
-        if (!parsedServers) {
-            const serversRes = await fetchWithFallback(`/ytvplus/stream?id_live=${id_live}`);
-            
-            parsedServers = serversRes.data.map((srv, index) => {
-                let realUrl = "", customHeaders = {}, swapKey = null, swapVal = null, userAgent = "Mozilla/5.0";
+    const promise = fetchWithFallback(`/ytvplus/stream?id_live=${encodeURIComponent(id_live)}`)
+        .then((serversRes) => {
+            const rawList = Array.isArray(serversRes.data) ? serversRes.data : [];
+            const parsedServers = [];
+
+            rawList.forEach((srv, index) => {
+                if (!srv || !srv.data || !srv.data.url) return;
+
+                let realUrl = '';
+                let customHeaders = {};
+                let swapKey = null;
+                let swapVal = null;
+                let userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
 
                 try {
-                    if (srv.data.url.startsWith('{') && srv.data.url.endsWith('}')) {
-                        const nestedObj = JSON.parse(srv.data.url);
-                        realUrl = nestedObj.url;
+                    const rawUrlStr = String(srv.data.url).trim();
+                    if (rawUrlStr.startsWith('{') && rawUrlStr.endsWith('}')) {
+                        const nestedObj = JSON.parse(rawUrlStr);
+                        realUrl = nestedObj.url || '';
                         if (nestedObj.agent) userAgent = nestedObj.agent;
-                        if (nestedObj.swap) {
-                            swapKey = Object.keys(nestedObj.swap)[0];
-                            swapVal = nestedObj.swap[swapKey];
+                        if (nestedObj.swap && typeof nestedObj.swap === 'object') {
+                            swapKey = Object.keys(nestedObj.swap)[0] || null;
+                            swapVal = swapKey ? nestedObj.swap[swapKey] : null;
                         }
-                        if (nestedObj.headers) customHeaders = { ...nestedObj.headers };
+                        if (nestedObj.headers && typeof nestedObj.headers === 'object') {
+                            customHeaders = { ...nestedObj.headers };
+                        }
                     } else {
-                        realUrl = srv.data.url;
+                        realUrl = rawUrlStr;
                     }
 
                     if (!customHeaders['User-Agent']) customHeaders['User-Agent'] = userAgent;
@@ -394,112 +270,1221 @@ router.get('/m', async (req, res) => {
                         if (!customHeaders['Referer']) customHeaders['Referer'] = origin + '/';
                         if (!customHeaders['Origin']) customHeaders['Origin'] = origin;
                     }
-                } catch (e) {
-                    realUrl = srv.data.url;
+                } catch {
+                    realUrl = String(srv.data.url || '');
                 }
 
-                const serverConfig = { realUrl, customHeaders, swapKey, swapVal, name: srv.name || `سيرفر ${index + 1}` };
-                serverCache.set(`srv_${id_live}_${index}`, serverConfig); 
-                return { index, name: serverConfig.name };
+                if (!realUrl || !isSafeExternalUrl(realUrl)) return;
+
+                const cleanName = srv.name || `سيرفر ${parsedServers.length + 1}`;
+                const serverConfig = { realUrl, customHeaders, swapKey, swapVal, name: cleanName };
+                const idx = parsedServers.length;
+                serverCache.set(`srv_${id_live}_${idx}`, serverConfig);
+                parsedServers.push({ index: idx, name: cleanName });
             });
-            serverCache.set(`servers_${id_live}`, parsedServers);
+
+            if (parsedServers.length > 0) {
+                serverCache.set(cacheKey, parsedServers);
+            }
+            return parsedServers;
+        })
+        .finally(() => {
+            activeServerPromises.delete(id_live);
+        });
+
+    activeServerPromises.set(id_live, promise);
+    return promise;
+}
+
+// === حماية الستريم السريعة ===
+const verifyStreamAccess = (req, res, next) => {
+    const { tk } = req.query;
+    const clientIp = getClientIp(req);
+
+    if (!verifySecureToken(tk, clientIp)) {
+        return res.status(403).send('Access Denied');
+    }
+
+    const referer = req.headers.referer || req.headers.origin || '';
+    const host = req.get('host') || '';
+    const userAgent = req.headers['user-agent'] || '';
+    const isApple = /iPhone|iPad|iPod|AppleCoreMedia|Safari/i.test(userAgent);
+
+    if (!referer && !isApple) {
+        return res.status(403).send('Direct Access Not Allowed');
+    }
+
+    if (referer && host && !referer.includes(host)) {
+        return res.status(403).send('Hotlinking Not Allowed');
+    }
+
+    next();
+};
+
+// ==========================================
+// 3. مسار الـ API (نظيف وسريع بدون بيانات غير ضرورية)
+// ==========================================
+router.get('/', async (req, res) => {
+    try {
+        const host = req.get('host');
+        const proto = getProtocol(req);
+        const cacheKey = `clean_matches_${host}`;
+        let cleanMatches = matchesCache.get(cacheKey);
+
+        if (!cleanMatches) {
+            const rawMatches = await getRawMatches();
+            cleanMatches = rawMatches
+                .filter((m) => m && m.id_live)
+                .map((match) => ({
+                    title: match.title || match.name || '',
+                    team1: match.team1 || '',
+                    team2: match.team2 || '',
+                    team1_logo: match.team1_logo || '',
+                    team2_logo: match.team2_logo || '',
+                    league: match.league || '',
+                    channel: match.channel || '',
+                    time: match.time || '',
+                    score: match.score || '',
+                    status: match.status || '',
+                    player_url: `${proto}://${host}${req.baseUrl}/m?v=${encodeId(match.id_live)}`
+                }));
+            matchesCache.set(cacheKey, cleanMatches);
         }
 
-        const clientIp = getClientIp(req);
-        const secureToken = generateSecureToken(clientIp);
-        const fullUrl = `https://${req.get('host')}${req.originalUrl}`;
-        const renderedHtml = ejs.render(playerTemplate, { 
-            displayTitle: displayTitle, 
-            servers: parsedServers, 
-            id_live, 
-            token: secureToken, 
-            fullUrl, 
-            baseUrl: req.baseUrl 
+        res.set({
+            'Cache-Control': 'public, max-age=20, s-maxage=30, stale-while-revalidate=60',
+            'Access-Control-Allow-Origin': '*'
         });
-        res.send(renderedHtml);
 
-    } catch (error) {
-        res.status(500).send("حدث خطأ أثناء الاتصال بالخادم.");
+        res.json({
+            status: 'success',
+            total: cleanMatches.length,
+            data: cleanMatches
+        });
+    } catch {
+        res.status(502).json({ status: 'error', message: 'تعذر جلب جدول المباريات حالياً' });
     }
 });
 
 // ==========================================
-// 4. مسار البروكسي لملف (M3U8)
+// 4. واجهة المشغل الاحترافية (مترجمة مسبقاً EJS لأقصى سرعة)
+// ==========================================
+const playerTemplate = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#09090b">
+    <title><%= displayTitle %> - بث مباشر</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800;900&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+    <style>
+        *, *::before, *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            background: #000;
+            color: #fff;
+            font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+            overflow: hidden;
+        }
+
+        .player-container {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            background: #000;
+            overflow: hidden;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        #video {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            background: #000;
+            z-index: 1;
+        }
+
+        /* Loading Overlay */
+        .loading-overlay {
+            position: absolute;
+            inset: 0;
+            background: rgba(9, 9, 11, 0.78);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            gap: 12px;
+            z-index: 20;
+            transition: opacity 0.25s ease;
+        }
+
+        .loading-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .spinner {
+            width: 44px;
+            height: 44px;
+            border: 3px solid rgba(255, 255, 255, 0.14);
+            border-top-color: #e11d48;
+            border-radius: 50%;
+            animation: spin 0.75s linear infinite;
+        }
+
+        .loading-text {
+            font-size: 14px;
+            font-weight: 700;
+            color: #e4e4e7;
+        }
+
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* Centered Message Card (Replaces Mute Overlay — triggers Smart Ad on click or X) */
+        .center-notice-backdrop {
+            position: absolute;
+            inset: 0;
+            z-index: 30;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            background: rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(3px);
+            -webkit-backdrop-filter: blur(3px);
+        }
+
+        .center-notice-backdrop.hidden {
+            display: none;
+        }
+
+        .center-notice-card {
+            position: relative;
+            width: 100%;
+            max-width: 340px;
+            background: rgba(18, 18, 24, 0.96);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 20px;
+            padding: 24px 20px 20px;
+            text-align: center;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+            cursor: pointer;
+            animation: popIn 0.25s ease;
+        }
+
+        @keyframes popIn {
+            from { opacity: 0; transform: scale(0.92); }
+            to { opacity: 1; transform: scale(1); }
+        }
+
+        .notice-close-x {
+            position: absolute;
+            top: 10px;
+            inset-inline-start: 10px;
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.08);
+            color: #f4f4f5;
+            font-size: 20px;
+            line-height: 1;
+            display: grid;
+            place-items: center;
+            cursor: pointer;
+            transition: background 0.18s ease, transform 0.18s ease;
+        }
+
+        .notice-close-x:hover {
+            background: rgba(225, 29, 72, 0.85);
+            transform: scale(1.06);
+        }
+
+        .notice-icon {
+            width: 54px;
+            height: 54px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #f43f5e, #e11d48);
+            color: #fff;
+            display: grid;
+            place-items: center;
+            margin: 0 auto 12px;
+            box-shadow: 0 10px 28px rgba(225, 29, 72, 0.4);
+        }
+
+        .notice-title {
+            font-size: 16px;
+            font-weight: 800;
+            color: #fff;
+            margin-bottom: 6px;
+        }
+
+        .notice-desc {
+            font-size: 13px;
+            color: #a1a1aa;
+            line-height: 1.55;
+            margin-bottom: 14px;
+        }
+
+        .notice-cta {
+            width: 100%;
+            padding: 10px 16px;
+            border: none;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: #fff;
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 800;
+            cursor: pointer;
+            box-shadow: 0 6px 20px rgba(16, 185, 129, 0.3);
+        }
+
+        /* Toast for Auto-failover / Notifications */
+        .player-toast {
+            position: absolute;
+            top: 72px;
+            left: 50%;
+            transform: translateX(-50%) translateY(-8px);
+            z-index: 26;
+            background: rgba(18, 18, 24, 0.92);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #fff;
+            padding: 7px 14px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 700;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.25s ease, transform 0.25s ease;
+            white-space: nowrap;
+        }
+
+        .player-toast.show {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
+
+        /* Top & Bottom Sleek Bars */
+        .hud-bar {
+            position: absolute;
+            inset-inline: 12px;
+            z-index: 12;
+            background: rgba(15, 15, 20, 0.72);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            border-radius: 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 8px 14px;
+            transition: opacity 0.3s ease, transform 0.3s ease;
+        }
+
+        .hud-top {
+            top: max(12px, env(safe-area-inset-top));
+        }
+
+        .hud-bottom {
+            bottom: max(12px, env(safe-area-inset-bottom));
+        }
+
+        .player-container.hide-ui { cursor: none; }
+        .player-container.hide-ui .hud-bar {
+            opacity: 0;
+            pointer-events: none;
+        }
+        .player-container.hide-ui .hud-top { transform: translateY(-10px); }
+        .player-container.hide-ui .hud-bottom { transform: translateY(10px); }
+
+        .brand-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            color: #fff;
+            text-decoration: none;
+            font-size: 13px;
+            font-weight: 900;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .brand-link span { color: #e11d48; }
+
+        .match-title {
+            font-size: 13px;
+            font-weight: 700;
+            color: #e4e4e7;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            text-align: left;
+            min-width: 0;
+        }
+
+        .live-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: rgba(225, 29, 72, 0.18);
+            border: 1px solid rgba(225, 29, 72, 0.38);
+            color: #fda4af;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 800;
+            flex-shrink: 0;
+        }
+
+        .live-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #ff2e55;
+            animation: pulseLive 1.5s infinite;
+        }
+
+        @keyframes pulseLive {
+            0% { box-shadow: 0 0 0 0 rgba(255, 46, 85, 0.7); }
+            70% { box-shadow: 0 0 0 6px rgba(255, 46, 85, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(255, 46, 85, 0); }
+        }
+
+        .controls-group {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .ctrl-btn {
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.06);
+            color: #f4f4f5;
+            display: grid;
+            place-items: center;
+            cursor: pointer;
+            transition: background 0.18s ease, transform 0.18s ease;
+        }
+
+        .ctrl-btn:hover { background: rgba(255, 255, 255, 0.16); }
+        .ctrl-btn:active { transform: scale(0.94); }
+
+        .ctrl-btn.play-primary {
+            background: linear-gradient(135deg, #f43f5e, #e11d48);
+            border-color: transparent;
+            box-shadow: 0 4px 14px rgba(225, 29, 72, 0.38);
+        }
+
+        .ctrl-server-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 36px;
+            padding: 0 12px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.07);
+            color: #fff;
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+
+        .ctrl-server-btn:hover { background: rgba(255, 255, 255, 0.14); }
+
+        /* Server Picker Modal */
+        .server-modal {
+            display: none;
+            position: absolute;
+            inset: 0;
+            z-index: 40;
+            background: rgba(0, 0, 0, 0.55);
+            backdrop-filter: blur(6px);
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+        }
+
+        .server-modal.open { display: flex; }
+
+        .server-box {
+            width: 100%;
+            max-width: 320px;
+            background: rgba(20, 20, 28, 0.98);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 18px;
+            padding: 16px;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+        }
+
+        .server-box-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-bottom: 10px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            font-size: 14px;
+            font-weight: 800;
+        }
+
+        .server-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 240px;
+            overflow-y: auto;
+        }
+
+        .server-item {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 10px 12px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            background: rgba(255, 255, 255, 0.04);
+            color: #e4e4e7;
+            font-family: inherit;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+            text-align: right;
+        }
+
+        .server-item.active {
+            background: rgba(225, 29, 72, 0.22);
+            border-color: rgba(225, 29, 72, 0.55);
+            color: #fff;
+        }
+
+        .server-item.failed {
+            opacity: 0.55;
+        }
+
+        .badge-status {
+            font-size: 11px;
+            font-weight: 700;
+            color: #10b981;
+        }
+
+        .server-item.failed .badge-status { color: #fb7185; }
+
+        @media (max-width: 520px) {
+            .hud-bar { padding: 7px 10px; inset-inline: 8px; border-radius: 12px; }
+            .match-title { font-size: 12px; max-width: 52%; }
+            .ctrl-server-btn span { display: none; }
+            .ctrl-server-btn { padding: 0 9px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="player-container" id="playerContainer">
+        <!-- Loading -->
+        <div id="loadingOverlay" class="loading-overlay">
+            <div class="spinner"></div>
+            <div class="loading-text" id="loadingText">جاري الاتصال بالبث المباشر...</div>
+        </div>
+
+        <!-- Toast -->
+        <div id="playerToast" class="player-toast"></div>
+
+        <!-- Centered Message Popup (with X close button -> triggers Smart Ad + Unmutes) -->
+        <div id="centerNotice" class="center-notice-backdrop hidden" role="dialog" aria-label="تفعيل الصوت والبث">
+            <div class="center-notice-card" id="centerNoticeCard">
+                <button type="button" class="notice-close-x" id="noticeCloseBtn" aria-label="إغلاق">&times;</button>
+                <div class="notice-icon">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                    </svg>
+                </div>
+                <div class="notice-title">تفعيل الصوت ومتابعة البث</div>
+                <div class="notice-desc">انقر هنا أو على علامة × لإغلاق الرسالة وتشغيل الصوت فوراً بأعلى جودة.</div>
+                <button type="button" class="notice-cta" id="noticeCtaBtn">تشغيل الصوت الآن</button>
+            </div>
+        </div>
+
+        <!-- Native Video Element (iOS Safari compatible fullscreen) -->
+        <video id="video" playsinline webkit-playsinline x5-playsinline autoplay muted preload="auto"></video>
+
+        <!-- Top HUD -->
+        <div class="hud-bar hud-top">
+            <a href="https://ytvplus.buzz/" target="_blank" rel="noopener noreferrer" class="brand-link">
+                ياسين <span>TV</span> بلس
+            </a>
+            <div class="match-title" title="<%= displayTitle %>"><%= displayTitle %></div>
+        </div>
+
+        <!-- Bottom HUD -->
+        <div class="hud-bar hud-bottom">
+            <div class="controls-group">
+                <button type="button" class="ctrl-btn play-primary" id="playPauseBtn" aria-label="تشغيل أو إيقاف">
+                    <svg id="pauseIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+                    <svg id="playIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><path d="M8 5v14l11-7z"/></svg>
+                </button>
+                <div class="live-badge">
+                    <span class="live-dot"></span>
+                    <span>LIVE</span>
+                </div>
+            </div>
+
+            <div class="controls-group">
+                <button type="button" class="ctrl-btn" id="muteToggleBtn" aria-label="كتم أو تشغيل الصوت">
+                    <svg id="volOnIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                    <svg id="volOffIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+                </button>
+
+                <% if (servers.length > 0) { %>
+                <button type="button" class="ctrl-server-btn" id="serverBtn" aria-label="تبديل السيرفر">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>
+                    <span id="currentServerLabel"><%= servers[0].name %></span>
+                </button>
+                <% } %>
+
+                <button type="button" class="ctrl-btn" id="fullscreenBtn" aria-label="ملء الشاشة">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Server Selector Modal -->
+        <div class="server-modal" id="serverModal">
+            <div class="server-box">
+                <div class="server-box-head">
+                    <span>اختر سيرفر البث</span>
+                    <button type="button" class="notice-close-x" id="closeServerModal" style="position:static;width:28px;height:28px;font-size:18px;">&times;</button>
+                </div>
+                <div class="server-list" id="serverList">
+                    <% servers.forEach(function(srv, i) { %>
+                    <button type="button" class="server-item <%= i === 0 ? 'active' : '' %>" data-server-index="<%= srv.index %>">
+                        <span><%= srv.name %></span>
+                        <span class="badge-status"><%= i === 0 ? 'نشط' : 'جاهز' %></span>
+                    </button>
+                    <% }); %>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            /* =====================================================
+               1) Smart Geo-CPM Ad Rotation (Matches Frontend Rules)
+               ===================================================== */
+            const AD_LINK_1 = 'https://asiafilm.org/4/82cf69c99b49c6b4d9851416378977e0';
+            const AD_LINK_2 = 'https://uplcm.com/4/12038862';
+            const HIGH_CPM_COUNTRIES = new Set([
+                'SA','AE','KW','QA','BH','OM',
+                'GB','DE','FR','NL','SE','NO','DK','CH','AT','BE','IT','ES','PT','IE','FI','LU','PL','CZ','GR',
+                'US','CA','AU','NZ'
+            ]);
+            const GULF_TZ = new Set(['Asia/Riyadh','Asia/Dubai','Asia/Kuwait','Asia/Qatar','Asia/Bahrain','Asia/Muscat']);
+            // 70% Link 2 / 30% Link 1 for High-CPM
+            const HIGH_CPM_CYCLE = [2, 2, 2, 1, 2, 2, 2, 1, 2, 1];
+            const STANDARD_CYCLE = [1, 2];
+
+            let detectedCountry = null;
+            let adFiredOnce = false;
+
+            function safeGet(s, k) { try { return s.getItem(k); } catch { return null; } }
+            function safeSet(s, k, v) { try { s.setItem(k, String(v)); } catch {} }
+
+            detectedCountry = safeGet(sessionStorage, 'ytv_geo_country_v1');
+            if (!detectedCountry) {
+                fetch('https://get.geojs.io/v1/ip/country.json', { mode: 'cors' })
+                    .then(r => (r.ok ? r.json() : null))
+                    .then(d => {
+                        if (d && d.country) {
+                            detectedCountry = String(d.country).toUpperCase();
+                            safeSet(sessionStorage, 'ytv_geo_country_v1', detectedCountry);
+                        }
+                    })
+                    .catch(() => {});
+            }
+
+            function isHighCpm() {
+                if (detectedCountry && HIGH_CPM_COUNTRIES.has(detectedCountry)) return true;
+                try {
+                    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+                    if (GULF_TZ.has(tz)) return true;
+                    if (tz.startsWith('Europe/') || tz.startsWith('Australia/') || tz === 'Pacific/Auckland') return true;
+                    if (/^America\/(New_York|Chicago|Denver|Los_Angeles|Phoenix|Toronto|Vancouver|Montreal)$/.test(tz)) return true;
+                } catch {}
+                return false;
+            }
+
+            function getNextAdUrl() {
+                const high = isHighCpm();
+                const cycle = high ? HIGH_CPM_CYCLE : STANDARD_CYCLE;
+                const key = high ? 'ytv_ad_idx_high_v1' : 'ytv_ad_idx_std_v1';
+                const raw = parseInt(safeGet(localStorage, key) || '0', 10);
+                const idx = Number.isFinite(raw) && raw >= 0 ? raw % cycle.length : 0;
+                const chosen = cycle[idx];
+                safeSet(localStorage, key, (idx + 1) % cycle.length);
+                return chosen === 2 ? AD_LINK_2 : AD_LINK_1;
+            }
+
+            function fireAdOnce() {
+                if (adFiredOnce) return;
+                adFiredOnce = true;
+                try {
+                    window.open(getNextAdUrl(), '_blank', 'noopener,noreferrer');
+                } catch {}
+            }
+
+            /* =====================================================
+               2) Player Variables & DOM References
+               ===================================================== */
+            const video = document.getElementById('video');
+            const playerContainer = document.getElementById('playerContainer');
+            const loadingOverlay = document.getElementById('loadingOverlay');
+            const loadingText = document.getElementById('loadingText');
+            const toastEl = document.getElementById('playerToast');
+            const centerNotice = document.getElementById('centerNotice');
+            const pauseIcon = document.getElementById('pauseIcon');
+            const playIcon = document.getElementById('playIcon');
+            const volOnIcon = document.getElementById('volOnIcon');
+            const volOffIcon = document.getElementById('volOffIcon');
+            const serverModal = document.getElementById('serverModal');
+            const serverLabel = document.getElementById('currentServerLabel');
+
+            const id_live = <%- JSON.stringify(id_live) %>;
+            const token = <%- JSON.stringify(token) %>;
+            const baseUrl = <%- JSON.stringify(baseUrl) %>;
+            const servers = <%- JSON.stringify(servers) %>;
+
+            let hls = null;
+            let currentServerIdx = 0;
+            let failedCountByServer = new Map();
+            let stallTimer = null;
+            let uiTimer = null;
+            let toastTimer = null;
+            let noticeDismissed = false;
+
+            function showToast(msg) {
+                toastEl.textContent = msg;
+                toastEl.classList.add('show');
+                clearTimeout(toastTimer);
+                toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+            }
+
+            function setLoading(show, text) {
+                if (text) loadingText.textContent = text;
+                loadingOverlay.classList.toggle('hidden', !show);
+            }
+
+            function syncVolumeIcons() {
+                const muted = video.muted || video.volume === 0;
+                volOnIcon.style.display = muted ? 'none' : 'block';
+                volOffIcon.style.display = muted ? 'block' : 'none';
+            }
+
+            function resetUiTimer() {
+                playerContainer.classList.remove('hide-ui');
+                clearTimeout(uiTimer);
+                uiTimer = setTimeout(() => {
+                    if (!video.paused && !serverModal.classList.contains('open') && centerNotice.classList.contains('hidden')) {
+                        playerContainer.classList.add('hide-ui');
+                    }
+                }, 3200);
+            }
+
+            playerContainer.addEventListener('mousemove', resetUiTimer);
+            playerContainer.addEventListener('touchstart', resetUiTimer, { passive: true });
+
+            /* =====================================================
+               3) iPhone / iOS + Android + Desktop Fullscreen Fix
+               ===================================================== */
+            function toggleFullscreen() {
+                const doc = document;
+                const isFs = !!(doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || video.webkitDisplayingFullscreen);
+
+                if (!isFs) {
+                    // الأولوية على iPhone/iOS هي العنصر video نفسه باستخدام webkitEnterFullscreen
+                    if (typeof video.webkitEnterFullscreen === 'function' && /iPhone|iPod/i.test(navigator.userAgent)) {
+                        try { video.webkitEnterFullscreen(); return; } catch {}
+                    }
+                    if (playerContainer.requestFullscreen) {
+                        playerContainer.requestFullscreen().catch(() => {
+                            if (typeof video.webkitEnterFullscreen === 'function') {
+                                try { video.webkitEnterFullscreen(); } catch {}
+                            }
+                        });
+                    } else if (playerContainer.webkitRequestFullscreen) {
+                        playerContainer.webkitRequestFullscreen();
+                    } else if (typeof video.webkitEnterFullscreen === 'function') {
+                        video.webkitEnterFullscreen();
+                    }
+                } else {
+                    if (doc.exitFullscreen) doc.exitFullscreen();
+                    else if (doc.webkitExitFullscreen) doc.webkitExitFullscreen();
+                    else if (typeof video.webkitExitFullscreen === 'function') video.webkitExitFullscreen();
+                }
+            }
+
+            document.getElementById('fullscreenBtn').addEventListener('click', (e) => {
+                e.stopPropagation();
+                toggleFullscreen();
+            });
+            video.addEventListener('dblclick', (e) => {
+                e.stopPropagation();
+                toggleFullscreen();
+            });
+
+            /* =====================================================
+               4) Centered Message Popup -> Unmute + Smart Ad
+               ===================================================== */
+            function dismissNoticeAndPlayAudio(e) {
+                if (e) e.stopPropagation();
+                fireAdOnce();
+                noticeDismissed = true;
+                centerNotice.classList.add('hidden');
+                video.muted = false;
+                video.volume = 1;
+                syncVolumeIcons();
+                video.play().catch(() => {});
+                resetUiTimer();
+            }
+
+            document.getElementById('centerNoticeCard').addEventListener('click', dismissNoticeAndPlayAudio);
+            document.getElementById('noticeCloseBtn').addEventListener('click', dismissNoticeAndPlayAudio);
+            document.getElementById('noticeCtaBtn').addEventListener('click', dismissNoticeAndPlayAudio);
+
+            /* =====================================================
+               5) Smart Server Failover Engine
+               ===================================================== */
+            function updateServerUI(idx) {
+                if (serverLabel && servers[idx]) {
+                    serverLabel.textContent = servers[idx].name;
+                }
+                document.querySelectorAll('.server-item').forEach((el) => {
+                    const sIdx = parseInt(el.dataset.serverIndex, 10);
+                    const isCurrent = sIdx === idx;
+                    const fails = failedCountByServer.get(sIdx) || 0;
+                    el.classList.toggle('active', isCurrent);
+                    el.classList.toggle('failed', fails >= 2 && !isCurrent);
+                    const badge = el.querySelector('.badge-status');
+                    if (badge) {
+                        badge.textContent = isCurrent ? 'نشط' : (fails >= 2 ? 'بطيء' : 'جاهز');
+                    }
+                });
+            }
+
+            function clearStallTimer() {
+                if (stallTimer) {
+                    clearTimeout(stallTimer);
+                    stallTimer = null;
+                }
+            }
+
+            function tryNextServer(reason) {
+                if (servers.length <= 1) {
+                    showToast('إعادة الاتصال بالبث...');
+                    loadServer(currentServerIdx, false);
+                    return;
+                }
+
+                const curFails = (failedCountByServer.get(currentServerIdx) || 0) + 1;
+                failedCountByServer.set(currentServerIdx, curFails);
+
+                let nextIdx = -1;
+                for (let step = 1; step <= servers.length; step++) {
+                    const candidate = (currentServerIdx + step) % servers.length;
+                    if ((failedCountByServer.get(candidate) || 0) < 3) {
+                        nextIdx = candidate;
+                        break;
+                    }
+                }
+
+                if (nextIdx === -1) {
+                    // تصفير العداد إذا جُربت كل السيرفرات
+                    failedCountByServer.clear();
+                    nextIdx = (currentServerIdx + 1) % servers.length;
+                }
+
+                showToast(reason || 'جاري التبديل تلقائياً لخادم أسرع...');
+                loadServer(nextIdx, false);
+            }
+
+            function startStallWatchdog() {
+                clearStallTimer();
+                stallTimer = setTimeout(() => {
+                    if (!video.paused && video.readyState < 3) {
+                        tryNextServer('تأخر التحميل — جاري التحويل لسيرفر بديل...');
+                    }
+                }, 9500);
+            }
+
+            function attemptAutoplay() {
+                setLoading(false);
+                video.play().then(() => {
+                    if (!noticeDismissed && video.muted) {
+                        centerNotice.classList.remove('hidden');
+                    }
+                    syncVolumeIcons();
+                    resetUiTimer();
+                }).catch(() => {
+                    if (!noticeDismissed) {
+                        centerNotice.classList.remove('hidden');
+                    }
+                    syncVolumeIcons();
+                });
+            }
+
+            function loadServer(serverIndex, manual = false) {
+                clearStallTimer();
+                currentServerIdx = serverIndex;
+                updateServerUI(serverIndex);
+                setLoading(true, manual ? 'جاري تغيير السيرفر...' : 'جاري الاتصال بالبث المباشر...');
+
+                const srv = servers[serverIndex];
+                if (!srv) {
+                    setLoading(true, 'لا توجد سيرفرات متاحة حالياً');
+                    return;
+                }
+
+                const manifestUrl = baseUrl + '/proxy/playlist.m3u8?id=' + encodeURIComponent(id_live) + '&s=' + srv.index + '&tk=' + encodeURIComponent(token);
+
+                if (hls) {
+                    try { hls.destroy(); } catch {}
+                    hls = null;
+                }
+
+                if (window.Hls && Hls.isSupported()) {
+                    hls = new Hls({
+                        enableWorker: true,
+                        lowLatencyMode: true,
+                        liveSyncDurationCount: 3,
+                        liveMaxLatencyDurationCount: 6,
+                        backBufferLength: 30,
+                        maxBufferLength: 18,
+                        fragLoadingTimeOut: 12000,
+                        manifestLoadingTimeOut: 12000,
+                        fragLoadingMaxRetry: 2,
+                        manifestLoadingMaxRetry: 2
+                    });
+
+                    let fatalMediaRetries = 0;
+
+                    hls.loadSource(manifestUrl);
+                    hls.attachMedia(video);
+
+                    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                        attemptAutoplay();
+                    });
+
+                    hls.on(Hls.Events.FRAG_LOADED, () => {
+                        clearStallTimer();
+                        failedCountByServer.set(serverIndex, 0);
+                    });
+
+                    hls.on(Hls.Events.ERROR, (event, data) => {
+                        if (!data || !data.fatal) return;
+                        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && fatalMediaRetries < 2) {
+                            fatalMediaRetries++;
+                            hls.recoverMediaError();
+                            return;
+                        }
+                        tryNextServer('السيرفر الحالي غير مستقر — يتم التبديل...');
+                    });
+                } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                    // تشغيل أصلي سلس لأجهزة iPhone / iPad / Safari
+                    video.src = manifestUrl;
+                    video.load();
+                    const onMeta = () => {
+                        video.removeEventListener('loadedmetadata', onMeta);
+                        attemptAutoplay();
+                    };
+                    video.addEventListener('loadedmetadata', onMeta);
+                    startStallWatchdog();
+                } else {
+                    setLoading(true, 'متصفحك لا يدعم تشغيل البث المباشر');
+                }
+
+                serverModal.classList.remove('open');
+            }
+
+            // مراقبة التقطيع التلقائي أثناء التشغيل
+            video.addEventListener('waiting', () => {
+                if (!video.paused) {
+                    setLoading(true, 'جاري تحسين البث...');
+                    startStallWatchdog();
+                }
+            });
+            video.addEventListener('playing', () => {
+                clearStallTimer();
+                setLoading(false);
+                pauseIcon.style.display = 'block';
+                playIcon.style.display = 'none';
+                resetUiTimer();
+            });
+            video.addEventListener('pause', () => {
+                clearStallTimer();
+                pauseIcon.style.display = 'none';
+                playIcon.style.display = 'block';
+                playerContainer.classList.remove('hide-ui');
+                clearTimeout(uiTimer);
+            });
+            video.addEventListener('error', () => {
+                if (video.src && !window.Hls?.isSupported()) {
+                    tryNextServer('حدث انقطاع — جاري التحويل لسيرفر آخر...');
+                }
+            });
+
+            // Controls Wiring
+            document.getElementById('playPauseBtn').addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (video.paused) video.play().catch(() => {});
+                else video.pause();
+            });
+
+            document.getElementById('muteToggleBtn').addEventListener('click', (e) => {
+                e.stopPropagation();
+                video.muted = !video.muted;
+                if (!video.muted && video.volume === 0) video.volume = 1;
+                syncVolumeIcons();
+            });
+
+            const serverBtn = document.getElementById('serverBtn');
+            if (serverBtn) {
+                serverBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    serverModal.classList.toggle('open');
+                });
+            }
+            document.getElementById('closeServerModal').addEventListener('click', () => {
+                serverModal.classList.remove('open');
+            });
+            serverModal.addEventListener('click', (e) => {
+                if (e.target === serverModal) serverModal.classList.remove('open');
+            });
+            document.querySelectorAll('.server-item').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const idx = parseInt(btn.dataset.serverIndex, 10);
+                    loadServer(idx, true);
+                });
+            });
+
+            // Start first server automatically
+            if (servers.length > 0) {
+                loadServer(0, false);
+            } else {
+                setLoading(true, 'لا توجد سيرفرات متوفرة حالياً لهذه المباراة');
+            }
+        })();
+    </script>
+</body>
+</html>`;
+
+// ترجمة القالب مرة واحدة عند الإقلاع لتقليل استهلاك المعالج
+const compiledPlayerTemplate = ejs.compile(playerTemplate, { rmWhitespace: false });
+
+// ==========================================
+// 5. مسار صفحة المشغل (/m)
+// ==========================================
+router.get('/m', async (req, res) => {
+    try {
+        const encodedId = req.query.v;
+        if (!encodedId) return res.status(400).send('لم تبدأ المباراة بعد');
+
+        const id_live = decodeId(encodedId);
+        if (!id_live) return res.status(400).send('رابط المباراة غير صالح');
+
+        const [rawMatches, parsedServers] = await Promise.all([
+            getRawMatches().catch(() => []),
+            getParsedServers(id_live)
+        ]);
+
+        // البحث في القائمة الخام (يُصلح مشكلة اختفاء الاسم في الكود القديم)
+        const matchInfo = rawMatches.find((m) => String(m.id_live) === String(id_live)) || {};
+        let displayTitle = matchInfo.title || matchInfo.name || '';
+        if (!displayTitle && matchInfo.team1 && matchInfo.team2) {
+            displayTitle = `${matchInfo.team1} × ${matchInfo.team2}`;
+        }
+        if (!displayTitle) displayTitle = 'بث مباشر';
+
+        const clientIp = getClientIp(req);
+        const secureToken = generateSecureToken(clientIp);
+
+        const renderedHtml = compiledPlayerTemplate({
+            displayTitle,
+            servers: parsedServers,
+            id_live,
+            token: secureToken,
+            baseUrl: req.baseUrl
+        });
+
+        res.set('Cache-Control', 'no-store');
+        res.send(renderedHtml);
+    } catch {
+        res.status(500).send('حدث خطأ أثناء الاتصال بالخادم، يرجى إعادة المحاولة.');
+    }
+});
+
+// ==========================================
+// 6. بروكسي ملف M3U8 مع Singleflight + CDN Cache
 // ==========================================
 router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
-    const { id, s, tk } = req.query; 
+    const { id, s, tk } = req.query;
     const srvConfig = serverCache.get(`srv_${id}_${s}`);
-    
-    if (!srvConfig || !srvConfig.realUrl) return res.status(404).send("Server not found");
 
-    const cacheKey = `m3u8_raw_${id}_${s}`;
+    if (!srvConfig || !srvConfig.realUrl) {
+        return res.status(404).send('Server not found');
+    }
+
+    const cacheKey = `m3u8_${id}_${s}`;
     let rawM3u8 = m3u8Cache.get(cacheKey);
 
     try {
         if (!rawM3u8) {
-            if (activeM3u8Requests.has(cacheKey)) {
-                rawM3u8 = await activeM3u8Requests.get(cacheKey);
+            if (activeM3u8Promises.has(cacheKey)) {
+                rawM3u8 = await activeM3u8Promises.get(cacheKey);
             } else {
-                const requestPromise = axiosInstance.get(srvConfig.realUrl, { 
-                    headers: srvConfig.customHeaders, responseType: 'text', timeout: 10000 
-                }).then(response => response.data);
-                
-                activeM3u8Requests.set(cacheKey, requestPromise);
-                rawM3u8 = await requestPromise;
-                
-                m3u8Cache.set(cacheKey, rawM3u8); 
-                activeM3u8Requests.delete(cacheKey); 
+                const promise = axiosInstance
+                    .get(srvConfig.realUrl, {
+                        headers: srvConfig.customHeaders,
+                        responseType: 'text',
+                        timeout: 9000
+                    })
+                    .then((response) => {
+                        m3u8Cache.set(cacheKey, response.data);
+                        return response.data;
+                    })
+                    .finally(() => {
+                        activeM3u8Promises.delete(cacheKey);
+                    });
+
+                activeM3u8Promises.set(cacheKey, promise);
+                rawM3u8 = await promise;
             }
         }
 
         const baseUrl = srvConfig.realUrl.substring(0, srvConfig.realUrl.lastIndexOf('/') + 1);
-        const lines = rawM3u8.split('\n');
-        
-        const modifiedLines = lines.map(line => {
-            let trimmed = line.trim();
-            if (!trimmed.startsWith('#') && trimmed !== '') {
-                let segmentUrl = trimmed.startsWith('http') ? trimmed : baseUrl + trimmed;
+        const lines = String(rawM3u8).split('\n');
+        const modifiedLines = new Array(lines.length);
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const trimmed = line.trim();
+            if (trimmed && !trimmed.startsWith('#')) {
+                let segmentUrl = /^https?:\/\//i.test(trimmed) ? trimmed : baseUrl + trimmed;
                 if (srvConfig.swapKey && srvConfig.swapVal !== null && segmentUrl.includes(srvConfig.swapKey)) {
                     segmentUrl = segmentUrl.replace(srvConfig.swapKey, srvConfig.swapVal);
                 }
-                return `${req.baseUrl}/proxy/segment.ts?id=${id}&s=${s}&tk=${tk}&url=${encodeURIComponent(segmentUrl)}`;
+                modifiedLines[i] = `${req.baseUrl}/proxy/segment.ts?id=${encodeURIComponent(id)}&s=${encodeURIComponent(s)}&tk=${encodeURIComponent(tk)}&url=${encodeURIComponent(segmentUrl)}`;
+            } else {
+                modifiedLines[i] = line;
             }
-            return line;
-        });
+        }
 
-        res.set({ 'Content-Type': 'application/vnd.apple.mpegurl', 'Access-Control-Allow-Origin': '*' });
+        res.set({
+            'Content-Type': 'application/vnd.apple.mpegurl',
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'public, max-age=1, s-maxage=1'
+        });
         res.send(modifiedLines.join('\n'));
-    } catch (error) {
-        activeM3u8Requests.delete(cacheKey); 
-        res.status(500).send("Playlist Error");
+    } catch {
+        res.status(502).send('Playlist Error');
     }
 });
 
 // ==========================================
-// 5. مسار البروكسي لقطع الفيديو (TS)
+// 7. بروكسي قطع الفيديو TS مع كاش مشترك + Request Coalescing
+//    (10,000 مشاهد يشاهدون نفس القطعة = طلب واحد فقط للأصل!)
 // ==========================================
 router.get('/proxy/segment.ts', verifyStreamAccess, async (req, res) => {
     const { id, s, url } = req.query;
     const srvConfig = serverCache.get(`srv_${id}_${s}`);
-    
-    if (!srvConfig) return res.status(404).send();
+    if (!srvConfig) return res.status(404).end();
 
-    const controller = new AbortController();
-    req.on('close', () => controller.abort());
-
+    let targetUrl;
     try {
-        const response = await axiosInstance.get(decodeURIComponent(url), {
-            headers: srvConfig.customHeaders, 
-            responseType: 'stream', 
-            timeout: 15000,
-            signal: controller.signal 
+        targetUrl = decodeURIComponent(String(url || ''));
+    } catch {
+        return res.status(400).end();
+    }
+
+    if (!isSafeExternalUrl(targetUrl)) {
+        return res.status(403).end();
+    }
+
+    const segKey = `${id}_${s}_${targetUrl}`;
+
+    // 1. تقديم فوري من الرام إذا كانت القطعة مخزنة
+    const cachedBuf = getSegmentCache(segKey);
+    if (cachedBuf) {
+        res.set({
+            'Content-Type': 'video/MP2T',
+            'Content-Length': cachedBuf.length,
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'public, max-age=10, s-maxage=15, immutable',
+            'X-Cache': 'HIT'
         });
-        
-        res.set({ 'Content-Type': 'video/MP2T', 'Access-Control-Allow-Origin': '*' });
-        response.data.pipe(res);
-    } catch (error) {
-        if (!axios.isCancel(error)) {
-            res.status(500).send();
+        return res.end(cachedBuf);
+    }
+
+    // 2. دمج الطلبات المتزامنة (Singleflight) لنفس القطعة
+    try {
+        let promise = activeSegmentPromises.get(segKey);
+        if (!promise) {
+            promise = axiosInstance
+                .get(targetUrl, {
+                    headers: srvConfig.customHeaders,
+                    responseType: 'arraybuffer',
+                    timeout: 12000,
+                    maxContentLength: MAX_SINGLE_SEGMENT_BYTES * 2
+                })
+                .then((response) => {
+                    const buf = Buffer.from(response.data);
+                    setSegmentCache(segKey, buf);
+                    return buf;
+                })
+                .finally(() => {
+                    activeSegmentPromises.delete(segKey);
+                });
+
+            activeSegmentPromises.set(segKey, promise);
+        }
+
+        const buf = await promise;
+        if (res.headersSent || req.destroyed) return;
+
+        res.set({
+            'Content-Type': 'video/MP2T',
+            'Content-Length': buf.length,
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'public, max-age=10, s-maxage=15, immutable',
+            'X-Cache': 'MISS'
+        });
+        res.end(buf);
+    } catch {
+        if (!res.headersSent) {
+            res.status(502).end();
         }
     }
 });
