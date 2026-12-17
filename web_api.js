@@ -588,8 +588,26 @@ const playerTemplate = `<!DOCTYPE html>
         let hls = null;
         let currentIndex = 0;
         let failoverAttempts = 0;
+        let hasStartedPlaying = false;
+        let stallWatchdog = null;
         let inactivityTimeout;
         let toastTimer;
+
+        function clearStallWatchdog() {
+            if (stallWatchdog) {
+                clearTimeout(stallWatchdog);
+                stallWatchdog = null;
+            }
+        }
+
+        function armStallWatchdog(ms) {
+            clearStallWatchdog();
+            stallWatchdog = setTimeout(() => {
+                if (!video.paused && video.readyState < 3) {
+                    tryAutoSwitch();
+                }
+            }, ms);
+        }
 
         function showToast(msg) {
             toastEl.textContent = msg;
@@ -687,6 +705,8 @@ const playerTemplate = `<!DOCTYPE html>
 
         // نفس منطق changeServer الأصلي تماماً مع إضافة التبديل التلقائي عند الفشل
         function changeServer(serverIndex, element = null) {
+            clearStallWatchdog();
+            hasStartedPlaying = false;
             currentIndex = serverIndex;
             showLoading('جاري الاتصال بالبث...');
 
@@ -704,18 +724,28 @@ const playerTemplate = `<!DOCTYPE html>
             if (Hls.isSupported()) {
                 hls = new Hls({
                     enableWorker: true,
-                    lowLatencyMode: true,
+                    startFragPrefetch: true,
+                    lowLatencyMode: false,
                     liveSyncDurationCount: 3,
-                    liveMaxLatencyDurationCount: 5,
-                    backBufferLength: 60,
-                    fragLoadingTimeOut: 15000,
-                    manifestLoadingTimeOut: 15000
+                    liveMaxLatencyDurationCount: 6,
+                    maxBufferLength: 20,
+                    maxMaxBufferLength: 40,
+                    backBufferLength: 30,
+                    maxBufferHole: 0.5,
+                    highBufferWatchdogPeriod: 2,
+                    fragLoadingTimeOut: 12000,
+                    manifestLoadingTimeOut: 8000,
+                    fragLoadingMaxRetry: 2,
+                    manifestLoadingMaxRetry: 1
                 });
                 hls.loadSource(manifestUrl);
                 hls.attachMedia(video);
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
                     failoverAttempts = 0;
                     attemptPlay();
+                });
+                hls.on(Hls.Events.FRAG_LOADED, function () {
+                    clearStallWatchdog();
                 });
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     if (data.fatal) {
@@ -745,8 +775,21 @@ const playerTemplate = `<!DOCTYPE html>
         const pauseIcon = document.getElementById('pauseIcon');
         const playIcon = document.getElementById('playIcon');
         playPauseBtn.addEventListener('click', (e) => { e.stopPropagation(); video.paused ? video.play() : video.pause(); });
+        video.addEventListener('playing', () => {
+            hasStartedPlaying = true;
+            clearStallWatchdog();
+            hideLoading();
+            pauseIcon.style.display = 'block';
+            playIcon.style.display = 'none';
+            resetInactivityTimer();
+        });
+        video.addEventListener('waiting', () => {
+            if (hasStartedPlaying && !video.paused) {
+                armStallWatchdog(10000);
+            }
+        });
         video.addEventListener('play', () => { pauseIcon.style.display = 'block'; playIcon.style.display = 'none'; resetInactivityTimer(); });
-        video.addEventListener('pause', () => { pauseIcon.style.display = 'none'; playIcon.style.display = 'block'; playerContainer.classList.remove('hide-ui'); clearTimeout(inactivityTimeout); });
+        video.addEventListener('pause', () => { clearStallWatchdog(); pauseIcon.style.display = 'none'; playIcon.style.display = 'block'; playerContainer.classList.remove('hide-ui'); clearTimeout(inactivityTimeout); });
 
         document.getElementById('muteBtn').addEventListener('click', (e) => {
             e.stopPropagation();
@@ -827,6 +870,26 @@ router.get('/m', async (req, res) => {
                 return { index, name: serverConfig.name };
             });
             serverCache.set(`servers_${id_live}`, parsedServers);
+        }
+
+        // تسخين مسبق لملف M3U8 لأول سيرفر بالخلفية ليكون الفتح فورياً عند طلب المشغل
+        if (parsedServers.length > 0) {
+            const firstSrv = serverCache.get(`srv_${id_live}_${parsedServers[0].index}`);
+            const warmKey = `m3u8_raw_${id_live}_${parsedServers[0].index}`;
+            if (firstSrv && firstSrv.realUrl && !m3u8Cache.get(warmKey) && !activeM3u8Requests.has(warmKey)) {
+                const warmPromise = axiosInstance.get(firstSrv.realUrl, {
+                    headers: firstSrv.customHeaders,
+                    responseType: 'text',
+                    timeout: 8000
+                }).then(r => {
+                    m3u8Cache.set(warmKey, r.data);
+                    return r.data;
+                }).finally(() => {
+                    activeM3u8Requests.delete(warmKey);
+                });
+                warmPromise.catch(() => {});
+                activeM3u8Requests.set(warmKey, warmPromise);
+            }
         }
 
         const clientIp = getClientIp(req);
