@@ -43,10 +43,10 @@ const generateSecureToken = (ip) => {
 
 async function fetchWithFallback(path) {
     try {
-        return await axiosInstance.get(`https://api.kirozozo.xyz${path}`, { timeout: 8000 });
+        return await axiosInstance.get(`https://pc.ytvplus.buzz${path}`, { timeout: 8000 });
     } catch (error) {
         console.log(`Primary API failed for ${path}, trying fallback...`);
-        return await axiosInstance.get(`https://ytv-42qp.onrender.com${path}`, { timeout: 8000 });
+        return await axiosInstance.get(`https://mob.ytvplus.buzz${path}`, { timeout: 8000 });
     }
 }
 
@@ -122,7 +122,7 @@ const playerTemplate = `
     <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
+- { box-sizing: border-box; margin: 0; padding: 0; }
         body, html { height: 100%; width: 100%; background-color: #000; font-family: 'Tajawal', sans-serif; overflow: hidden; display: flex; justify-content: center; align-items: center; }
         .player-container { position: relative; width: 100%; height: 100%; max-width: 1200px; max-height: 800px; background-color: #000; overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none; }
         .loading-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.85); backdrop-filter: blur(10px); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 25; transition: opacity 0.3s ease; pointer-events: auto; }
