@@ -219,6 +219,15 @@ const playerTemplate = `<!DOCTYPE html>
             user-select: none;
             -webkit-user-select: none;
         }
+        .player-container.pseudo-fs {
+            position: fixed !important;
+            inset: 0 !important;
+            width: 100vw !important;
+            height: 100dvh !important;
+            height: 100vh;
+            z-index: 99999 !important;
+            background: #000 !important;
+        }
         #video {
             position: absolute;
             inset: 0;
@@ -467,7 +476,7 @@ const playerTemplate = `<!DOCTYPE html>
     <div class="player-container" id="playerContainer">
         <div id="loadingOverlay" class="loading-overlay">
             <div class="spinner"></div>
-            <div class="loading-text" id="loadingText">جاري التحميل...</div>
+            <div class="loading-text" id="loadingText">جاري الاتصال بالبث...</div>
         </div>
 
         <div id="playerToast" class="player-toast"></div>
@@ -525,7 +534,8 @@ const playerTemplate = `<!DOCTYPE html>
                     <span id="activeSrvLabel"><%= servers.length > 0 ? servers[0].name : 'الخوادم' %></span>
                 </button>
                 <button type="button" class="ctrl-btn" id="fullscreenBtn" aria-label="ملء الشاشة">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                    <svg id="fsEnterIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                    <svg id="fsExitIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>
                 </button>
             </div>
         </div>
@@ -658,23 +668,140 @@ const playerTemplate = `<!DOCTYPE html>
         playerContainer.addEventListener('mousemove', resetInactivityTimer);
         playerContainer.addEventListener('touchstart', resetInactivityTimer, { passive: true });
 
-        // إصلاح تكبير الشاشة للآيفون + أندرويد + كمبيوتر
+        // نظام ملء شاشة 3 طبقات يعمل على الحاسوب + الآيفون + الأندرويد + الشاشات الذكية + WebView
+        let isPseudoFs = false;
+        const fsEnterIcon = document.getElementById('fsEnterIcon');
+        const fsExitIcon = document.getElementById('fsExitIcon');
+
+        function isInNativeFullscreen() {
+            return !!(
+                document.fullscreenElement ||
+                document.webkitFullscreenElement ||
+                document.mozFullScreenElement ||
+                document.msFullscreenElement ||
+                video.webkitDisplayingFullscreen
+            );
+        }
+
+        function syncFsIcon(active) {
+            if (fsEnterIcon) fsEnterIcon.style.display = active ? 'none' : 'block';
+            if (fsExitIcon) fsExitIcon.style.display = active ? 'block' : 'none';
+        }
+
+        function lockLandscapeSafe() {
+            try {
+                if (screen.orientation && typeof screen.orientation.lock === 'function') {
+                    screen.orientation.lock('landscape').catch(() => {});
+                }
+            } catch {}
+        }
+
+        function unlockOrientationSafe() {
+            try {
+                if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+                    screen.orientation.unlock();
+                }
+            } catch {}
+        }
+
+        function setPseudoFullscreen(active) {
+            isPseudoFs = active;
+            playerContainer.classList.toggle('pseudo-fs', active);
+            syncFsIcon(active);
+            // إبلاغ الصفحة الأب (الموقع) لتكبير الـ iframe على الشاشات الذكية والهواتف والـ WebView
+            try {
+                if (window.parent && window.parent !== window) {
+                    window.parent.postMessage({ type: 'YTV_TOGGLE_FULLSCREEN', active: active }, '*');
+                }
+            } catch {}
+            if (active) lockLandscapeSafe();
+            else unlockOrientationSafe();
+        }
+
+        function tryVideoNativeFullscreen() {
+            if (typeof video.webkitEnterFullscreen === 'function') {
+                try {
+                    if (video.readyState >= 1) {
+                        video.webkitEnterFullscreen();
+                        return true;
+                    }
+                } catch {}
+            }
+            const fn = video.requestFullscreen || video.webkitRequestFullscreen || video.mozRequestFullScreen || video.msRequestFullscreen;
+            if (typeof fn === 'function') {
+                try {
+                    const p = fn.call(video);
+                    if (p && typeof p.catch === 'function') {
+                        p.then(() => { syncFsIcon(true); lockLandscapeSafe(); }).catch(() => setPseudoFullscreen(true));
+                    } else {
+                        syncFsIcon(true);
+                    }
+                    return true;
+                } catch {}
+            }
+            return false;
+        }
+
         function toggleFullscreen() {
-            const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen);
-            if (!isFs) {
-                if (/iPhone|iPod/i.test(navigator.userAgent) && typeof video.webkitEnterFullscreen === 'function') {
-                    video.webkitEnterFullscreen();
+            const active = isInNativeFullscreen() || isPseudoFs;
+            if (!active) {
+                const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+                // 1) أجهزة Apple: الأفضلية لعنصر video مباشرة
+                if (isIOS) {
+                    if (tryVideoNativeFullscreen()) return;
+                    setPseudoFullscreen(true);
                     return;
                 }
-                if (playerContainer.requestFullscreen) playerContainer.requestFullscreen().catch(() => { if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); });
-                else if (playerContainer.webkitRequestFullscreen) playerContainer.webkitRequestFullscreen();
-                else if (typeof video.webkitEnterFullscreen === 'function') video.webkitEnterFullscreen();
+                // 2) الحاسوب والأندرويد والشاشات الذكية: محاولة تكبير الحاوية أولاً ثم الفيديو ثم وضع ملء الشاشة التوافقي
+                const reqFs = playerContainer.requestFullscreen || playerContainer.webkitRequestFullscreen || playerContainer.mozRequestFullScreen || playerContainer.msRequestFullscreen;
+                if (typeof reqFs === 'function') {
+                    try {
+                        const result = reqFs.call(playerContainer);
+                        if (result && typeof result.catch === 'function') {
+                            result.then(() => {
+                                syncFsIcon(true);
+                                lockLandscapeSafe();
+                            }).catch(() => {
+                                if (!tryVideoNativeFullscreen()) setPseudoFullscreen(true);
+                            });
+                            return;
+                        }
+                        syncFsIcon(true);
+                        lockLandscapeSafe();
+                        return;
+                    } catch {}
+                }
+                if (!tryVideoNativeFullscreen()) {
+                    setPseudoFullscreen(true);
+                }
             } else {
-                if (document.exitFullscreen) document.exitFullscreen();
-                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-                else if (typeof video.webkitExitFullscreen === 'function') video.webkitExitFullscreen();
+                if (isPseudoFs) setPseudoFullscreen(false);
+                try {
+                    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+                    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+                    else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
+                    else if (document.msExitFullscreen) document.msExitFullscreen();
+                    else if (video.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === 'function') video.webkitExitFullscreen();
+                } catch {}
+                unlockOrientationSafe();
+                syncFsIcon(false);
             }
         }
+
+        ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'].forEach(ev => {
+            document.addEventListener(ev, () => {
+                const nowFs = isInNativeFullscreen();
+                if (nowFs) isPseudoFs = false;
+                syncFsIcon(nowFs || isPseudoFs);
+                if (!nowFs && !isPseudoFs) unlockOrientationSafe();
+            });
+        });
+        video.addEventListener('webkitbeginfullscreen', () => syncFsIcon(true));
+        video.addEventListener('webkitendfullscreen', () => syncFsIcon(false));
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isPseudoFs) setPseudoFullscreen(false);
+        });
+
         playerContainer.addEventListener('dblclick', (e) => { e.stopPropagation(); toggleFullscreen(); });
         document.getElementById('fullscreenBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleFullscreen(); });
 
@@ -776,7 +903,7 @@ const playerTemplate = `<!DOCTYPE html>
             currentIndex = serverIndex;
 
             if (!keepFrameVisible) {
-                showLoading('جاري التحميل...');
+                showLoading('جاري الاتصال بالبث...');
             }
 
             if (element) {
