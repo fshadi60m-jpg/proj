@@ -467,7 +467,7 @@ const playerTemplate = `<!DOCTYPE html>
     <div class="player-container" id="playerContainer">
         <div id="loadingOverlay" class="loading-overlay">
             <div class="spinner"></div>
-            <div class="loading-text" id="loadingText">جاري الاتصال بالبث...</div>
+            <div class="loading-text" id="loadingText">جاري التحميل...</div>
         </div>
 
         <div id="playerToast" class="player-toast"></div>
@@ -776,7 +776,7 @@ const playerTemplate = `<!DOCTYPE html>
             currentIndex = serverIndex;
 
             if (!keepFrameVisible) {
-                showLoading('جاري الاتصال بالبث...');
+                showLoading('جاري التحميل...');
             }
 
             if (element) {
