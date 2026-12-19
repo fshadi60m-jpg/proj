@@ -435,7 +435,302 @@
       direction: ltr;
     }
 
-    /* ==================== 4. قسم القاعات وحضور المحاضرة ==================== */
+    /* ==================== 4. قسم الجدول الدراسي التفاعلي ==================== */
+    .schedule-panel {
+      background: var(--card);
+      border-radius: 20px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+      border: 1px solid var(--border);
+    }
+
+    .schedule-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .schedule-header h3 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 800;
+      color: var(--primary);
+    }
+
+    .schedule-header-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .refresh-att-btn {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      color: var(--primary);
+      padding: 5px 12px;
+      border-radius: 50px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .refresh-att-btn:hover {
+      background: var(--primary-light);
+      border-color: var(--primary-border);
+    }
+    .refresh-att-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
+    .live-clock-badge {
+      background: var(--primary-light);
+      color: var(--primary-dark);
+      border: 1px solid var(--primary-border);
+      padding: 5px 14px;
+      border-radius: 50px;
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .days-tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      margin-bottom: 16px;
+      scrollbar-width: thin;
+    }
+
+    .day-tab {
+      background: #f8fafc;
+      border: 1.5px solid var(--border);
+      color: var(--muted);
+      padding: 8px 16px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.2s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .day-tab:hover {
+      border-color: #93c5fd;
+      color: var(--primary);
+    }
+
+    .day-tab.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: white;
+      box-shadow: 0 4px 12px rgba(0, 75, 147, 0.22);
+    }
+
+    .today-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      display: inline-block;
+    }
+    .day-tab.active .today-dot {
+      background: #6ee7b7;
+    }
+
+    .lessons-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 14px;
+    }
+
+    .lesson-card {
+      background: #f8fafc;
+      border: 1.5px solid var(--border);
+      border-radius: 16px;
+      padding: 16px 18px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .lesson-card:hover {
+      border-color: #93c5fd;
+      background: #ffffff;
+      transform: translateY(-2px);
+      box-shadow: 0 6px 14px rgba(0, 0, 0, 0.05);
+    }
+
+    /* تمييز المحاضرة الجارية الآن */
+    .lesson-card.current-lesson {
+      background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%);
+      border: 2px solid var(--success);
+      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.22);
+    }
+
+    .lesson-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .lesson-title {
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--text);
+      line-height: 1.35;
+    }
+
+    .lesson-card.current-lesson .lesson-title {
+      color: #064e3b;
+    }
+
+    .live-now-badge {
+      background: var(--success);
+      color: white;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 3px 10px;
+      border-radius: 50px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      animation: pulseLive 1.8s infinite;
+    }
+
+    @keyframes pulseLive {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.72; }
+    }
+
+    /* شارة حالة اليوكلما للأسبوع الحالي */
+    .att-status-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .att-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 8px;
+    }
+
+    .att-taken {
+      background: #dcfce7;
+      color: #166534;
+      border: 1px solid #86efac;
+    }
+
+    .att-pending {
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #fcd34d;
+    }
+
+    .att-loading {
+      background: #f1f5f9;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+
+    /* شارات الساعات المدمجة داخل البطاقة */
+    .lesson-slots {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .slot-chip {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 4px 9px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      direction: ltr;
+    }
+
+    .lesson-card.current-lesson .slot-chip {
+      background: rgba(255, 255, 255, 0.75);
+      border-color: #6ee7b7;
+      color: #065f46;
+    }
+
+    .slot-chip.slot-active {
+      background: var(--success-dark) !important;
+      border-color: var(--success-dark) !important;
+      color: #ffffff !important;
+      box-shadow: 0 2px 6px rgba(5, 150, 105, 0.3);
+    }
+
+    .lesson-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px dashed rgba(0, 0, 0, 0.08);
+    }
+
+    .lesson-time {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--text);
+      direction: ltr;
+    }
+    .lesson-card.current-lesson .lesson-time {
+      color: #065f46;
+    }
+
+    .lesson-room {
+      background: var(--primary-light);
+      color: var(--primary);
+      border: 1px solid var(--primary-border);
+      padding: 4px 11px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 800;
+      direction: ltr;
+    }
+    .lesson-card.current-lesson .lesson-room {
+      background: var(--success-dark);
+      color: white;
+      border-color: var(--success-dark);
+    }
+
+    .no-lessons-box {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 26px 16px;
+      background: #f8fafc;
+      border: 1.5px dashed var(--border);
+      border-radius: 14px;
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 14px;
+    }
+
+    /* ==================== 5. قسم القاعات وحضور المحاضرة ==================== */
     .yoklama-panel {
       background: var(--card);
       border-radius: 20px;
@@ -640,10 +935,11 @@
       .nav-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       .btn-nav-switch { grid-column: span 2; justify-content: center; }
       .main-container { padding: 14px; }
-      .yoklama-panel { padding: 16px; }
+      .schedule-panel, .yoklama-panel { padding: 16px; }
       .selected-room-bar { flex-direction: column; align-items: stretch; }
       .btn-yoklama-main { width: 100%; }
-      .rooms-grid { grid-template-columns: 1fr; max-height: 360px; }
+      .rooms-grid, .lessons-grid { grid-template-columns: 1fr; }
+      .rooms-grid { max-height: 360px; }
       .login-card { padding: 24px 18px; }
     }
   </style>
@@ -748,11 +1044,29 @@
       <pre id="rawJsonBox" class="raw-json-box"></pre>
     </div>
 
+    <!-- ==================== قسم الجدول الدراسي التفاعلي ==================== -->
+    <section class="schedule-panel">
+      <div class="schedule-header">
+        <h3>📅 الجدول الدراسي الأسبوعي</h3>
+        <div class="schedule-header-tools">
+          <button type="button" id="refreshAttBtn" class="refresh-att-btn" onclick="loadAttendanceStatuses()">🔄 تحديث حالة اليوكلما</button>
+          <span class="live-clock-badge" id="liveClockBadge">🕒 --:--</span>
+        </div>
+      </div>
+
+      <div id="daysTabs" class="days-tabs"></div>
+
+      <div id="lessonsGrid" class="lessons-grid">
+        <div class="no-lessons-box">جاري جلب الجدول الدراسي...</div>
+      </div>
+    </section>
+
+    <!-- ==================== قسم القاعات وحضور المحاضرة ==================== -->
     <section class="yoklama-panel">
       <div class="panel-top">
         <div class="panel-title">
           <h3>📍 تسجيل حضور المحاضرة (Yoklama QR)</h3>
-          <p>ابحث برقم القاعة أو اسمها، انقر لاختيارها، ثم اضغط على زر تسجيل الحضور</p>
+          <p>يتم تحديد قاعة المحاضرة الحالية تلقائياً، أو يمكنك اختيار أي قاعة يدوياً</p>
         </div>
       </div>
 
@@ -789,6 +1103,11 @@
 <script>
   let allRooms = [];
   let selectedRoom = null;
+  let weeklySchedule = [];
+  let attendanceStatuses = [];
+  let isCheckingAttendance = false;
+  let selectedDayIndex = new Date().getDay();
+  let clockInterval = null;
   const STORAGE_KEY = 'arelim_saved_accounts_v1';
 
   // ==================== إدارة الحسابات المحفوظة ====================
@@ -977,10 +1296,12 @@
         showDashAlert({
           type: 'info',
           title: `أهلاً بك ${data.user.name}`,
-          message: 'اختر "تسجيل دخول البوابة" من الشريط العلوي، ثم حدد القاعة لتسجيل حضور المحاضرة.'
+          message: 'تم جلب جدولك الدراسي وفحص حالة اليوكلما وتحديد محاضرتك الحالية تلقائياً إن وُجدت.'
         });
 
-        loadRooms();
+        startLiveClock();
+        await Promise.all([loadRooms(), loadSchedule(), loadAttendanceStatuses()]);
+        autoSelectCurrentLectureRoom();
       } else {
         showLoginAlert('danger', 'فشل تسجيل الدخول', data.message || 'تأكد من صحة البيانات أو الكابتشا');
         loadCaptcha();
@@ -988,6 +1309,250 @@
     } catch (e) {
       btn.disabled = false;
       showLoginAlert('danger', 'خطأ في الاتصال', 'حدث خطأ أثناء محاولة تسجيل الدخول');
+    }
+  }
+
+  // ==================== الجدول الدراسي وفحص اليوكلما التلقائي ====================
+  function timeToMinutes(hhmm) {
+    if (!hhmm || !hhmm.includes(':')) return -1;
+    const [h, m] = hhmm.split(':').map(Number);
+    return h * 60 + m;
+  }
+
+  function getNowMinutes() {
+    const now = new Date();
+    return now.getHours() * 60 + now.getMinutes();
+  }
+
+  function isSlotActiveNow(slot, dayIndex) {
+    const todayIndex = new Date().getDay();
+    if (dayIndex !== todayIndex) return false;
+    const nowMins = getNowMinutes();
+    const startMins = timeToMinutes(slot.start);
+    const endMins = timeToMinutes(slot.end);
+    return startMins !== -1 && endMins !== -1 && nowMins >= startMins && nowMins <= endMins;
+  }
+
+  // تنظيف أسماء المواد للمطابقة الدقيقة (مثلاً إزالة النقاط الزائدة في بداية أو نهاية الاسم)
+  function cleanCourseTitle(str) {
+    return normalizeText(str).replace(/^[.\s-]+|[.\s-]+$/g, '').replace(/\s+/g, ' ');
+  }
+
+  function findAttendanceForCourse(courseName) {
+    if (!attendanceStatuses || attendanceStatuses.length === 0) return null;
+    const target = cleanCourseTitle(courseName);
+    return attendanceStatuses.find(st => {
+      const candidate = cleanCourseTitle(st.name);
+      return candidate === target || candidate.includes(target) || target.includes(candidate);
+    }) || null;
+  }
+
+  async function loadAttendanceStatuses() {
+    const btn = document.getElementById('refreshAttBtn');
+    isCheckingAttendance = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ جاري الفحص...';
+    }
+    if (weeklySchedule.length > 0) {
+      renderDayLessons(selectedDayIndex);
+    }
+
+    try {
+      const res = await fetch('/arelim/api/attendance-status');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.statuses)) {
+        attendanceStatuses = data.statuses;
+      }
+    } catch (e) {
+      console.error('Attendance status check error:', e);
+    } finally {
+      isCheckingAttendance = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🔄 تحديث حالة اليوكلما';
+      }
+      if (weeklySchedule.length > 0) {
+        renderDayLessons(selectedDayIndex);
+      }
+    }
+  }
+
+  // تجميع الساعات التابعة لنفس الدرس ونفس القاعة في بطاقة واحدة
+  function groupDayLessons(lessons) {
+    const groupsMap = new Map();
+
+    lessons.forEach(item => {
+      const key = `${item.name.trim()}__${item.room.trim()}`;
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, {
+          name: item.name.trim(),
+          room: item.room.trim(),
+          slots: []
+        });
+      }
+      groupsMap.get(key).slots.push({
+        start: item.start,
+        end: item.end
+      });
+    });
+
+    const grouped = Array.from(groupsMap.values()).map(g => {
+      g.slots.sort((a, b) => a.start.localeCompare(b.start));
+      g.start = g.slots[0].start;
+      g.end = g.slots[g.slots.length - 1].end;
+      return g;
+    });
+
+    grouped.sort((a, b) => a.start.localeCompare(b.start));
+    return grouped;
+  }
+
+  function startLiveClock() {
+    const updateClock = () => {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const daysAr = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+      document.getElementById('liveClockBadge').textContent = `🕒 ${daysAr[now.getDay()]} - ${hh}:${mm}`;
+      if (weeklySchedule.length > 0) {
+        renderDayLessons(selectedDayIndex);
+      }
+    };
+    updateClock();
+    if (clockInterval) clearInterval(clockInterval);
+    clockInterval = setInterval(updateClock, 30000);
+  }
+
+  async function loadSchedule() {
+    try {
+      const res = await fetch('/arelim/api/schedule');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.schedule)) {
+        weeklySchedule = data.schedule.map(day => ({
+          ...day,
+          groupedLessons: groupDayLessons(day.lessons || [])
+        }));
+        selectedDayIndex = new Date().getDay();
+        renderDaysTabs();
+        renderDayLessons(selectedDayIndex);
+      } else {
+        document.getElementById('lessonsGrid').innerHTML = `<div class="no-lessons-box">تعذر جلب الجدول الدراسي</div>`;
+      }
+    } catch (e) {
+      document.getElementById('lessonsGrid').innerHTML = `<div class="no-lessons-box">خطأ في الاتصال أثناء جلب الجدول</div>`;
+    }
+  }
+
+  function renderDaysTabs() {
+    const tabsEl = document.getElementById('daysTabs');
+    const todayIndex = new Date().getDay();
+
+    tabsEl.innerHTML = weeklySchedule.map(day => {
+      const isSelected = day.dayIndex === selectedDayIndex;
+      const isToday = day.dayIndex === todayIndex;
+      return `
+        <button type="button" class="day-tab ${isSelected ? 'active' : ''}" onclick="selectScheduleDay(${day.dayIndex})">
+          ${isToday ? '<span class="today-dot" title="اليوم"></span>' : ''}
+          <span>${day.nameAr}</span>
+          <small style="opacity:0.75;">(${day.groupedLessons.length})</small>
+        </button>
+      `;
+    }).join('');
+  }
+
+  function selectScheduleDay(dayIndex) {
+    selectedDayIndex = dayIndex;
+    renderDaysTabs();
+    renderDayLessons(dayIndex);
+  }
+
+  function renderDayLessons(dayIndex) {
+    const grid = document.getElementById('lessonsGrid');
+    const dayObj = weeklySchedule.find(d => d.dayIndex === dayIndex);
+
+    if (!dayObj || dayObj.groupedLessons.length === 0) {
+      grid.innerHTML = `<div class="no-lessons-box">🎉 لا توجد محاضرات مجدولة في يوم ${dayObj ? dayObj.nameAr : 'هذا اليوم'}.</div>`;
+      return;
+    }
+
+    grid.innerHTML = dayObj.groupedLessons.map(group => {
+      const activeNow = group.slots.some(s => isSlotActiveNow(s, dayIndex));
+      const safeRoom = group.room.replace(/'/g, "\\'");
+
+      const slotsHtml = group.slots.map(s => {
+        const slotIsLive = isSlotActiveNow(s, dayIndex);
+        return `<span class="slot-chip ${slotIsLive ? 'slot-active' : ''}">${s.start} - ${s.end}</span>`;
+      }).join('');
+
+      // شارة حالة اليوكلما للأسبوع الحالي
+      let attBadgeHtml = '';
+      if (isCheckingAttendance && attendanceStatuses.length === 0) {
+        attBadgeHtml = `<span class="att-badge att-loading">⏳ جاري فحص اليوكلما...</span>`;
+      } else {
+        const att = findAttendanceForCourse(group.name);
+        if (att && att.hasData) {
+          if (att.isTaken) {
+            attBadgeHtml = `<span class="att-badge att-taken">✅ مأخوذة (الأسبوع ${att.currentWeek} • ${att.count} ساعات)</span>`;
+          } else {
+            attBadgeHtml = `<span class="att-badge att-pending">⏳ غير مأخوذة بعد (الأسبوع ${att.currentWeek})</span>`;
+          }
+        }
+      }
+
+      return `
+        <div class="lesson-card ${activeNow ? 'current-lesson' : ''}" onclick="selectRoomBySchedule('${safeRoom}')" title="انقر لتحديد هذه القاعة لتسجيل الحضور">
+          <div class="lesson-top">
+            <div class="lesson-title">${group.name}</div>
+            ${activeNow ? '<span class="live-now-badge">🔴 جارية الآن</span>' : ''}
+          </div>
+          ${attBadgeHtml ? `<div class="att-status-row">${attBadgeHtml}</div>` : ''}
+          <div class="lesson-slots">
+            ${slotsHtml}
+          </div>
+          <div class="lesson-meta">
+            <span class="lesson-time">⏰ ${group.start} - ${group.end} (${group.slots.length} ساعات)</span>
+            <span class="lesson-room">🚪 ${group.room}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  // مطابقة اسم القاعة من الجدول مع قائمة قاعات الحضور وتحديدها تلقائياً
+  function selectRoomBySchedule(roomLabel) {
+    if (!roomLabel || allRooms.length === 0) return;
+
+    const cleanTarget = normalizeText(roomLabel).replace(/\s+/g, '');
+    const codeToken = cleanTarget.split('(')[0];
+
+    const matched = allRooms.find(r => {
+      const rCode = normalizeText(r.lokasyon_kodu).replace(/\s+/g, '');
+      const rName = normalizeText(r.lokasyon_adi).replace(/\s+/g, '');
+      return (
+        rCode === codeToken ||
+        rName === cleanTarget ||
+        (codeToken.length >= 4 && (rCode.includes(codeToken) || rName.includes(codeToken)))
+      );
+    });
+
+    if (matched) {
+      selectRoom(matched.lokasyon_id);
+    } else {
+      const searchInput = document.getElementById('roomSearch');
+      searchInput.value = roomLabel;
+      filterRooms();
+    }
+  }
+
+  function autoSelectCurrentLectureRoom() {
+    const todayIndex = new Date().getDay();
+    const todayObj = weeklySchedule.find(d => d.dayIndex === todayIndex);
+    if (!todayObj) return;
+
+    const currentGroup = todayObj.groupedLessons.find(g => g.slots.some(s => isSlotActiveNow(s, todayIndex)));
+    if (currentGroup) {
+      selectRoomBySchedule(currentGroup.room);
     }
   }
 
@@ -1181,6 +1746,8 @@
           rawData: srv,
           courseRows: srv.rows
         });
+        // تحديث حالة اليوكلما تلقائياً لتتحول شارة الدرس إلى "مأخوذة"
+        loadAttendanceStatuses();
       } else {
         let friendlyTitle = '⚠️ لم يتم تسجيل الحضور';
         let friendlyMsg = cleanMsg || 'تعذر تسجيل الحضور في هذه القاعة حالياً.';
@@ -1208,6 +1775,9 @@
 
   function logoutView() {
     selectedRoom = null;
+    weeklySchedule = [];
+    attendanceStatuses = [];
+    if (clockInterval) clearInterval(clockInterval);
     document.getElementById('selectedRoomBar').classList.add('empty');
     document.getElementById('selectedRoomCode').textContent = 'لم يتم الاختيار';
     document.getElementById('selectedRoomName').textContent = 'اختر القاعة من القائمة أدناه';
