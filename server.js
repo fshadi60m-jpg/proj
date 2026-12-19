@@ -242,7 +242,7 @@ router.get('/api/schedule', async (req, res) => {
 
         const startTimeRaw = lines[2] || '';
         const endTimeRaw = lines[3] || '';
-        const room = (lines[4] || 'غير محدد').trim().split(/\s+/)[0];
+        const room = lines[4] || 'غير محدد';
 
         if (name) {
           lessons.push({
