@@ -544,7 +544,7 @@ const playerTemplate = `<!DOCTYPE html>
     <script>
         // ====== الإعلانات الذكية (70% للرابط الثاني في الخليج وأوروبا) ======
         const AD_LINK_1 = 'https://asiafilm.org/4/82cf69c99b49c6b4d9851416378977e0';
-        const AD_LINK_2 = 'https://uplcm.com/4/12038862';
+        const AD_LINK_2 = 'https://asiafilm.org/4/82cf69c99b49c6b4d9851416378977e0';
         const HIGH_CPM_COUNTRIES = new Set(['SA','AE','KW','QA','BH','OM','GB','DE','FR','NL','SE','NO','DK','CH','AT','BE','IT','ES','PT','IE','FI','LU','PL','CZ','GR','US','CA','AU','NZ']);
         const GULF_TZ = new Set(['Asia/Riyadh','Asia/Dubai','Asia/Kuwait','Asia/Qatar','Asia/Bahrain','Asia/Muscat']);
         const HIGH_CPM_CYCLE = [2,2,2,1,2,2,2,1,2,1];
