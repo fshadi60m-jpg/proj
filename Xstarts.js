@@ -24,6 +24,7 @@ app.use(Admin.trackerMiddleware); // تسجيل الإحصائيات والتح�
 const Sadeem = require("./Sadeem.js");
 const FloraTv = require("./FloraTv.js");
 const YTvPlus = require("./YTvPlus.js");
+const YTvPlusNew = require("./YTvPlus+.js"); // <--- الملف الجديد
 const YouTube = require("./YouTube.js");
 const WebApi = require("./web_api.js");
 const ArelimApi = require("./server.js"); // <--- ملف بوابة ARELim
@@ -35,6 +36,7 @@ app.use("/admin", Admin.router); // <--- مسار لوحة تحكم الأدمن
 app.use("/sadeem", Sadeem);
 app.use("/floratv", FloraTv);
 app.use("/ytvplus", YTvPlus);
+app.use("/ytvplus-plus", YTvPlusNew); // <--- مسار الملف الجديد
 app.use("/youtube", YouTube);
 app.use("/web", WebApi);
 
