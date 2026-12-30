@@ -275,7 +275,7 @@ function injectUrlDeep(obj, idFields, urlBuilder) {
 
 // ================== دالة مخصصة لمسار /matches ==================
 // تفضّل channel_id / channel / id_live أولاً، ثم id كـ fallback
-// لأن id في المباريات قد يكون match_id وليس channel_id
+// وتضيف title_channel (اسم القناة الصحيح)
 function injectMatchUrls(obj, baseUrl, lang) {
   if (!obj || typeof obj !== 'object') return;
 
@@ -295,6 +295,33 @@ function injectMatchUrls(obj, baseUrl, lang) {
             item.url_d = `${baseUrl}/stream/${lang}?id=${encodeURIComponent(id)}`;
           } catch {}
         }
+
+        // ✅ إضافة title_channel — اسم القناة الصحيح
+        const channelNameFields = [
+          'channel_name', 'channel_title', 'name_channel',
+          'channel', 'channelName', 'channelTitle'
+        ];
+        let channelName = null;
+        for (const f of channelNameFields) {
+          if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
+            channelName = String(item[f]).trim(); break;
+          }
+        }
+
+        // fallback: name أو title
+        if (!channelName) {
+          const fallbackFields = ['name', 'title', 'name_ar', 'name_en'];
+          for (const f of fallbackFields) {
+            if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
+              channelName = String(item[f]).trim(); break;
+            }
+          }
+        }
+
+        if (channelName) {
+          item.title_channel = channelName;
+        }
+
         injectMatchUrls(item, baseUrl, lang);
       }
     }
@@ -499,7 +526,7 @@ function extractSearchItems(obj, baseUrl, lang) {
 
 // ================== المسارات ==================
 
-// 1) الأقسام: GET /dramalive/tag/ar  |  /dramalive/tag?lang=ar
+// 1) الأقسام
 app.get(['/tag', '/tag/:lang'], async (req, res) => {
   try {
     const type = req.query.type || 'tv';
@@ -529,7 +556,7 @@ app.get(['/tag', '/tag/:lang'], async (req, res) => {
   }
 });
 
-// 2) القنوات: GET /dramalive/chan/ar?topic=...  |  /dramalive/chan?lang=ar&topic=...
+// 2) القنوات
 app.get(['/chan', '/chan/:lang'], async (req, res) => {
   try {
     const topic = req.query.topic || 'hot_now';
@@ -560,7 +587,7 @@ app.get(['/chan', '/chan/:lang'], async (req, res) => {
   }
 });
 
-// 3) المباريات: GET /dramalive/matches/ar  |  /dramalive/matches?lang=ar
+// 3) المباريات
 app.get(['/matches', '/matches/:lang'], async (req, res) => {
   try {
     const lang = extractLang(req);
@@ -577,10 +604,10 @@ app.get(['/matches', '/matches/:lang'], async (req, res) => {
     const base = getBaseUrl(req);
     const out = JSON.parse(JSON.stringify(data));
 
-    // ✅ استخدام الدالة المخصصة: تفضّل channel_id → channel → id_live → id
+    // ✅ إضافة url_d + title_channel
     injectMatchUrls(out, base, lang);
 
-    // تحويل التوقيت إلى إسطنبول (الوقت فقط)
+    // تحويل التوقيت إلى إسطنبول
     convertTimesToIstanbul(out);
 
     res.json(out);
