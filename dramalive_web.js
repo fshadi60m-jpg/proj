@@ -37,7 +37,7 @@ const CONFIG = {
   HOT_NOW_TTL: 20 * 60 * 1000,       // 20 دقيقة لقسم hot_now
   MATCHES_TTL: 5 * 60 * 1000,        // 5 دقائق للمباريات
   STREAM_TTL: 5 * 60 * 1000,         // 5 دقائق للبث والسيرفرات
-  SEARCH_TTL: 60 * 1000,             // دقيقة واحدة للبحث
+  UNKNOWN_ID_TTL: 24 * 60 * 60 * 1000, // منع إعادة فحص نفس المعرّف المجهول خلال 24 ساعة
   MAX_MEM_CACHE: 500,                // الحد الأقصى لعناصر كاش الذاكرة
   MIN_REQUEST_INTERVAL: 400,         // أقل فاصل بين الطلبات لنفس السيرفر
   REQUEST_TIMEOUT: 15000,
@@ -102,24 +102,24 @@ function getMemCache(key) {
   const entry = memoryCache.get(key);
   if (!entry) return null;
   if (entry.expiresAt > Date.now()) return entry.data;
-  memoryCache.delete(key);
   return null;
+}
+
+// يرجع آخر نسخة محفوظة حتى لو انتهت مدتها (للعمل كاحتياط عند فشل السيرفر الخارجي)
+function getStaleMemCache(key) {
+  const entry = memoryCache.get(key);
+  return entry ? entry.data : null;
 }
 
 function setMemCache(key, data, ttl) {
   if (data === undefined || data === null) return;
-  memoryCache.set(key, { data, expiresAt: Date.now() + ttl });
+  // تحديث الترتيب بحذف المفتاح أولاً ثم إضافته (LRU خفيف)
+  if (memoryCache.has(key)) memoryCache.delete(key);
+  memoryCache.set(key, { data, expiresAt: Date.now() + ttl, updatedAt: Date.now() });
 
-  if (memoryCache.size > CONFIG.MAX_MEM_CACHE) {
-    const now = Date.now();
-    for (const [k, v] of memoryCache) {
-      if (v.expiresAt <= now) memoryCache.delete(k);
-    }
-    // إذا لا يزال ممتلئاً احذف الأقدم
-    while (memoryCache.size > CONFIG.MAX_MEM_CACHE) {
-      const oldestKey = memoryCache.keys().next().value;
-      memoryCache.delete(oldestKey);
-    }
+  while (memoryCache.size > CONFIG.MAX_MEM_CACHE) {
+    const oldestKey = memoryCache.keys().next().value;
+    memoryCache.delete(oldestKey);
   }
 }
 
@@ -181,6 +181,17 @@ async function writeJsonAtomic(filePath, dataObj) {
   }
 }
 
+function writeJsonAtomicSync(filePath, dataObj) {
+  try {
+    ensureCacheDirSync();
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(dataObj), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    console.warn(`[cache] فشل الحفظ المتزامن للملف ${path.basename(filePath)}:`, err.message);
+  }
+}
+
 // حفظ مؤجل خفيف (Debounce) لتجميع التحديثات المتتالية بكتابة واحدة على القرص
 function scheduleFileWrite(filePath, dataGetter) {
   if (pendingWrites.has(filePath)) return;
@@ -189,8 +200,23 @@ function scheduleFileWrite(filePath, dataGetter) {
     writeJsonAtomic(filePath, dataGetter());
   }, 500);
   if (typeof timer.unref === 'function') timer.unref();
-  pendingWrites.set(filePath, timer);
+  pendingWrites.set(filePath, { timer, dataGetter });
 }
+
+// تفريغ كل عمليات الحفظ المعلقة قبل إغلاق السيرفر حتى لا تضيع أي بيانات
+function flushPendingWritesSync() {
+  for (const [filePath, entry] of pendingWrites) {
+    clearTimeout(entry.timer);
+    pendingWrites.delete(filePath);
+    try {
+      writeJsonAtomicSync(filePath, entry.dataGetter());
+    } catch {}
+  }
+}
+
+process.once('SIGINT', flushPendingWritesSync);
+process.once('SIGTERM', flushPendingWritesSync);
+process.once('beforeExit', flushPendingWritesSync);
 
 // فهرسة أسماء القنوات داخل الذاكرة للوصول الفوري O(1)
 function getLangNameMap(lang) {
@@ -592,120 +618,161 @@ async function getSettings(forceRefresh = false) {
 // ================== دوال جلب وتخزين الأقسام والقنوات يومياً ==================
 async function fetchAndCacheTags(lang, type = 'tv', forceRefresh = false) {
   const fileLang = SUPPORTED_FILE_LANGS.includes(lang) ? lang : null;
+  const memKey = `tag:${type}:${lang}`;
+
+  const getStaleFallback = () => {
+    if (fileLang) {
+      const entry = tagsStore.get(fileLang)?.types?.[type];
+      if (entry?.data) return entry.data;
+    }
+    return getStaleMemCache(memKey);
+  };
 
   if (fileLang) {
-    const store = tagsStore.get(fileLang);
-    const entry = store?.types?.[type];
+    const entry = tagsStore.get(fileLang)?.types?.[type];
     if (!forceRefresh && entry && isDailyFresh(entry)) {
-      return entry.data;
+      return { data: entry.data, cacheStatus: 'HIT' };
     }
   } else {
-    const memKey = `tag:${type}:${lang}`;
     const cached = getMemCache(memKey);
-    if (!forceRefresh && cached) return cached;
+    if (!forceRefresh && cached) return { data: cached, cacheStatus: 'HIT' };
   }
 
-  return singleFlight(`tag:${type}:${lang}`, async () => {
-    // إعادة الفحص بعد دخول الطابور
+  return singleFlight(memKey, async () => {
     if (fileLang) {
-      const store = tagsStore.get(fileLang);
-      const entry = store?.types?.[type];
-      if (!forceRefresh && entry && isDailyFresh(entry)) return entry.data;
+      const entry = tagsStore.get(fileLang)?.types?.[type];
+      if (!forceRefresh && entry && isDailyFresh(entry)) {
+        return { data: entry.data, cacheStatus: 'HIT' };
+      }
     } else {
-      const cached = getMemCache(`tag:${type}:${lang}`);
-      if (!forceRefresh && cached) return cached;
+      const cached = getMemCache(memKey);
+      if (!forceRefresh && cached) return { data: cached, cacheStatus: 'HIT' };
     }
 
-    const { liveUrl } = await getSettings();
-    const payload = buildBasePayload({ type }, lang);
-    const data = await sendEncryptedPost(`${liveUrl}glt`, payload, lang);
+    try {
+      const { liveUrl } = await getSettings();
+      const payload = buildBasePayload({ type }, lang);
+      const data = await sendEncryptedPost(`${liveUrl}glt`, payload, lang);
 
-    if (fileLang) {
-      const today = getTodayKey();
-      const now = Date.now();
-      const store = tagsStore.get(fileLang) || { date: today, updatedAt: now, types: {} };
-      store.date = today;
-      store.updatedAt = now;
-      store.types[type] = { date: today, updatedAt: now, data };
-      tagsStore.set(fileLang, store);
-      scheduleFileWrite(getTagFilePath(fileLang), () => tagsStore.get(fileLang));
-    } else {
-      setMemCache(`tag:${type}:${lang}`, data, CONFIG.DAILY_TTL);
+      if (fileLang) {
+        const today = getTodayKey();
+        const now = Date.now();
+        const store = tagsStore.get(fileLang) || { date: today, updatedAt: now, types: {} };
+        store.date = today;
+        store.updatedAt = now;
+        store.types[type] = { date: today, updatedAt: now, data };
+        tagsStore.set(fileLang, store);
+        scheduleFileWrite(getTagFilePath(fileLang), () => tagsStore.get(fileLang));
+      } else {
+        setMemCache(memKey, data, CONFIG.DAILY_TTL);
+      }
+
+      return { data, cacheStatus: 'MISS' };
+    } catch (err) {
+      const stale = getStaleFallback();
+      if (stale) {
+        console.warn(`[stale-fallback] /tag (${lang}/${type}) استخدام آخر نسخة محفوظة:`, err.message);
+        return { data: stale, cacheStatus: 'STALE' };
+      }
+      throw err;
     }
-
-    return data;
   });
 }
 
 async function fetchAndCacheChannels(lang, type = 'tv', topic = 'hot_now', forceRefresh = false) {
   const isHotNow = String(topic).toLowerCase() === 'hot_now';
   const topicKey = `${type}:${topic}`;
+  const memKey = `chan:${topicKey}:${lang}`;
 
-  // قسم hot_now: كاش بالذاكرة لمدة 20 دقيقة فقط
+  // قسم hot_now: كاش بالذاكرة لمدة 20 دقيقة فقط + fallback لآخر نسخة محفوظة
   if (isHotNow) {
-    const memKey = `chan:${topicKey}:${lang}`;
     const cached = getMemCache(memKey);
-    if (!forceRefresh && cached) return cached;
+    if (!forceRefresh && cached) return { data: cached, cacheStatus: 'HIT' };
 
     return singleFlight(memKey, async () => {
       const recheck = getMemCache(memKey);
-      if (!forceRefresh && recheck) return recheck;
+      if (!forceRefresh && recheck) return { data: recheck, cacheStatus: 'HIT' };
 
+      try {
+        const { liveUrl } = await getSettings();
+        const payload = buildBasePayload({ type, topic }, lang);
+        const data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
+
+        setMemCache(memKey, data, CONFIG.HOT_NOW_TTL);
+        indexChannelNames(data, lang);
+        return { data, cacheStatus: 'MISS' };
+      } catch (err) {
+        const stale = getStaleMemCache(memKey);
+        if (stale) {
+          console.warn(`[stale-fallback] /chan hot_now (${lang}) استخدام آخر نسخة محفوظة:`, err.message);
+          return { data: stale, cacheStatus: 'STALE' };
+        }
+        throw err;
+      }
+    });
+  }
+
+  // باقي الأقسام: حفظ في ملفين محليين (عربي / إنجليزي) وتحديث يومي مرة واحدة + fallback لآخر نسخة
+  const fileLang = SUPPORTED_FILE_LANGS.includes(lang) ? lang : null;
+
+  const getStaleFallback = () => {
+    if (fileLang) {
+      const entry = channelsStore.get(fileLang)?.topics?.[topicKey];
+      if (entry?.data) return entry.data;
+    }
+    return getStaleMemCache(memKey);
+  };
+
+  if (fileLang) {
+    const entry = channelsStore.get(fileLang)?.topics?.[topicKey];
+    if (!forceRefresh && entry && isDailyFresh(entry)) {
+      return { data: entry.data, cacheStatus: 'HIT' };
+    }
+  } else {
+    const cached = getMemCache(memKey);
+    if (!forceRefresh && cached) return { data: cached, cacheStatus: 'HIT' };
+  }
+
+  return singleFlight(memKey, async () => {
+    if (fileLang) {
+      const entry = channelsStore.get(fileLang)?.topics?.[topicKey];
+      if (!forceRefresh && entry && isDailyFresh(entry)) {
+        return { data: entry.data, cacheStatus: 'HIT' };
+      }
+    } else {
+      const cached = getMemCache(memKey);
+      if (!forceRefresh && cached) return { data: cached, cacheStatus: 'HIT' };
+    }
+
+    try {
       const { liveUrl } = await getSettings();
       const payload = buildBasePayload({ type, topic }, lang);
       const data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
 
-      setMemCache(memKey, data, CONFIG.HOT_NOW_TTL);
-      indexChannelNames(data, lang);
-      return data;
-    });
-  }
+      if (fileLang) {
+        const today = getTodayKey();
+        const now = Date.now();
+        const store = channelsStore.get(fileLang) || { date: today, updatedAt: now, topics: {} };
+        store.date = today;
+        store.updatedAt = now;
+        store.topics[topicKey] = { date: today, updatedAt: now, data };
+        channelsStore.set(fileLang, store);
+        indexChannelNames(data, fileLang);
+        scheduleFileWrite(getChannelFilePath(fileLang), () => channelsStore.get(fileLang));
+      } else {
+        setMemCache(memKey, data, CONFIG.DAILY_TTL);
+        indexChannelNames(data, lang);
+      }
 
-  // باقي الأقسام: حفظ في ملفين محليين (عربي / إنجليزي) وتحديث يومي مرة واحدة
-  const fileLang = SUPPORTED_FILE_LANGS.includes(lang) ? lang : null;
-
-  if (fileLang) {
-    const store = channelsStore.get(fileLang);
-    const entry = store?.topics?.[topicKey];
-    if (!forceRefresh && entry && isDailyFresh(entry)) {
-      return entry.data;
+      return { data, cacheStatus: 'MISS' };
+    } catch (err) {
+      const stale = getStaleFallback();
+      if (stale) {
+        console.warn(`[stale-fallback] /chan ${topic} (${lang}) استخدام آخر نسخة محفوظة:`, err.message);
+        return { data: stale, cacheStatus: 'STALE' };
+      }
+      throw err;
     }
-  } else {
-    const memKey = `chan:${topicKey}:${lang}`;
-    const cached = getMemCache(memKey);
-    if (!forceRefresh && cached) return cached;
-  }
-
-  return singleFlight(`chan:${topicKey}:${lang}`, async () => {
-    if (fileLang) {
-      const store = channelsStore.get(fileLang);
-      const entry = store?.topics?.[topicKey];
-      if (!forceRefresh && entry && isDailyFresh(entry)) return entry.data;
-    } else {
-      const cached = getMemCache(`chan:${topicKey}:${lang}`);
-      if (!forceRefresh && cached) return cached;
-    }
-
-    const { liveUrl } = await getSettings();
-    const payload = buildBasePayload({ type, topic }, lang);
-    const data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
-
-    if (fileLang) {
-      const today = getTodayKey();
-      const now = Date.now();
-      const store = channelsStore.get(fileLang) || { date: today, updatedAt: now, topics: {} };
-      store.date = today;
-      store.updatedAt = now;
-      store.topics[topicKey] = { date: today, updatedAt: now, data };
-      channelsStore.set(fileLang, store);
-      indexChannelNames(data, fileLang);
-      scheduleFileWrite(getChannelFilePath(fileLang), () => channelsStore.get(fileLang));
-    } else {
-      setMemCache(`chan:${topicKey}:${lang}`, data, CONFIG.DAILY_TTL);
-      indexChannelNames(data, lang);
-    }
-
-    return data;
   });
 }
 
@@ -749,8 +816,8 @@ async function syncDailyData(forceRefresh = false) {
 
       if (!needTags && !needChans) continue;
 
-      const tagData = await fetchAndCacheTags(lang, 'tv', forceRefresh);
-      const topicIds = extractTopicIds(tagData);
+      const tagRes = await fetchAndCacheTags(lang, 'tv', forceRefresh);
+      const topicIds = extractTopicIds(tagRes?.data);
 
       for (const topicId of topicIds) {
         try {
@@ -799,9 +866,42 @@ function injectUrlDeep(obj, idFields, urlBuilder) {
   }
 }
 
+// جلب أسماء القنوات الجديدة غير الموجودة في الملفات المحلية (مرة واحدة لكل ID خلال 24 ساعة)
+const unknownChannelChecked = new Map(); // id -> checkedAt timestamp
+
+function resolveUnknownChannelsInBackground(missingIds, lang) {
+  if (!missingIds || missingIds.size === 0) return;
+  const now = Date.now();
+
+  for (const id of missingIds) {
+    const lastCheck = unknownChannelChecked.get(id);
+    if (lastCheck && now - lastCheck < CONFIG.UNKNOWN_ID_TTL) continue;
+    unknownChannelChecked.set(id, now);
+
+    // تنظيف خفيف إذا كبرت القائمة
+    if (unknownChannelChecked.size > 500) {
+      for (const [k, ts] of unknownChannelChecked) {
+        if (now - ts >= CONFIG.UNKNOWN_ID_TTL) unknownChannelChecked.delete(k);
+      }
+    }
+
+    const infoCacheKey = `stream_info:${lang}:${id}`;
+    singleFlight(infoCacheKey, async () => {
+      try {
+        const { liveUrl } = await getSettings();
+        const fresh = await sendEncryptedPost(`${liveUrl}glasbi`, buildBasePayload({ id }, lang), lang);
+        setMemCache(infoCacheKey, fresh, CONFIG.STREAM_TTL);
+        if (fresh?.live) indexChannelNames(fresh.live, lang);
+      } catch (err) {
+        console.warn(`[resolve-channel] تعذر جلب اسم القناة ${id}:`, err.message);
+      }
+    }).catch(() => {});
+  }
+}
+
 // ================== دالة مخصصة لمسار /matches ==================
 // تضيف url_d وتستبدل id القناة في title_channel باسم القناة الحقيقي من ملفات الكاش المحلية
-function injectMatchUrls(obj, baseUrl, lang) {
+function injectMatchUrls(obj, baseUrl, lang, missingIds = null) {
   if (!obj || typeof obj !== 'object') return;
 
   if (Array.isArray(obj)) {
@@ -843,21 +943,22 @@ function injectMatchUrls(obj, baseUrl, lang) {
           }
         }
 
-        // 3) Fallback أخير إذا لم يُعثر على اسم في أي مكان
+        // 3) إذا لم يُعثر على اسم في أي مكان، أضفه للقائمة لجلب اسمه بالخلفية فوراً
         if (!channelName && id) {
           channelName = id;
+          if (missingIds) missingIds.add(id);
         }
 
         if (channelName) {
           item.title_channel = channelName;
         }
 
-        injectMatchUrls(item, baseUrl, lang);
+        injectMatchUrls(item, baseUrl, lang, missingIds);
       }
     }
   } else {
     for (const key of Object.keys(obj)) {
-      injectMatchUrls(obj[key], baseUrl, lang);
+      injectMatchUrls(obj[key], baseUrl, lang, missingIds);
     }
   }
 }
@@ -982,61 +1083,6 @@ function formatDateIstanbul(date) {
   }
 }
 
-// ================== تنقية نتائج البحث ==================
-function extractSearchItems(obj, baseUrl, lang) {
-  const results = [];
-  const seen = new Set();
-
-  const idFields = ['id_live', 'channel_id', 'id'];
-  const nameFields = ['name', 'title', 'name_ar', 'name_en'];
-  const imgFields = ['img_url', 'image', 'logo', 'img'];
-
-  function walk(node) {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item);
-      return;
-    }
-
-    let idVal = null;
-    for (const f of idFields) {
-      if (node[f] !== undefined && node[f] !== null && String(node[f]).trim() !== '') {
-        idVal = node[f]; break;
-      }
-    }
-
-    if (idVal) {
-      const key = String(idVal);
-      if (!seen.has(key)) {
-        let nameVal = '';
-        for (const f of nameFields) {
-          if (node[f]) { nameVal = String(node[f]).trim(); break; }
-        }
-        let imgVal = '';
-        for (const f of imgFields) {
-          if (node[f]) { imgVal = String(node[f]).trim(); break; }
-        }
-
-        if (nameVal) {
-          seen.add(key);
-          results.push({
-            id_live: key,
-            name: nameVal,
-            img_url: imgVal,
-            url_d: `${baseUrl}/stream/${lang}?id=${encodeURIComponent(key)}`
-          });
-        }
-      }
-    }
-
-    for (const k of Object.keys(node)) walk(node[k]);
-  }
-
-  walk(obj);
-  results.sort((a, b) => a.name.localeCompare(b.name, 'ar', { sensitivity: 'base' }));
-  return results;
-}
-
 // ================== دالة مساعدة لتجميع السيرفرات ==================
 function parseServers(liveInfo, baseUrl, idLive, lang) {
   const servers = [];
@@ -1082,12 +1128,48 @@ function parseServers(liveInfo, baseUrl, idLive, lang) {
 
 // ================== المسارات ==================
 
-// 1) الأقسام — محفوظة في ملفين (tags_ar.json, tags_en.json) وتتحدث يومياً مرة واحدة
+// ضبط هيدر الكاش وحالة الاستجابة (HIT / MISS / STALE)
+function setCacheHeaders(res, cacheStatus, normalMaxAgeSec) {
+  res.set('X-Cache-Status', cacheStatus);
+  const maxAge = cacheStatus === 'STALE' ? 30 : normalMaxAgeSec;
+  res.set('Cache-Control', `public, max-age=${maxAge}`);
+}
+
+// 0) مسار مراقبة خفيف لحالة الكاش والملفات
+app.get('/status', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const files = {};
+  for (const lang of SUPPORTED_FILE_LANGS) {
+    const tStore = tagsStore.get(lang);
+    const cStore = channelsStore.get(lang);
+    files[lang] = {
+      tags_date: tStore?.date || null,
+      channels_date: cStore?.date || null,
+      topics_count: cStore?.topics ? Object.keys(cStore.topics).length : 0,
+      indexed_names: channelNameIndex.get(lang)?.size || 0,
+      searchable_channels: channelSearchIndex.get(lang)?.size || 0
+    };
+  }
+
+  res.json({
+    result: 0,
+    date_today: getTodayKey(),
+    is_daily_sync_running: isSyncRunning,
+    memory_cache_size: memoryCache.size,
+    inflight_requests: inflightRequests.size,
+    pending_file_writes: pendingWrites.size,
+    unknown_channels_checked: unknownChannelChecked.size,
+    settings_updated_at: settingsCache.updatedAt ? new Date(settingsCache.updatedAt).toISOString() : null,
+    files
+  });
+});
+
+// 1) الأقسام — محفوظة في ملفين (tags_ar.json, tags_en.json) وتتحدث يومياً مرة واحدة + Stale Fallback
 app.get(['/tag', '/tag/:lang'], async (req, res) => {
   try {
     const type = (req.query.type || 'tv').toString();
     const lang = extractLang(req);
-    const data = await fetchAndCacheTags(lang, type);
+    const { data, cacheStatus } = await fetchAndCacheTags(lang, type);
 
     const base = getBaseUrl(req);
     const out = cloneData(data);
@@ -1098,19 +1180,21 @@ app.get(['/tag', '/tag/:lang'], async (req, res) => {
       (id) => `${base}/chan/${lang}?type=${encodeURIComponent(type)}&topic=${encodeURIComponent(id)}`
     );
 
+    setCacheHeaders(res, cacheStatus, 3600);
     res.json(out);
   } catch (error) {
     res.status(500).json({ result: -1, error: 'فشل جلب الأقسام', details: error.message });
   }
 });
 
-// 2) القنوات — محفوظة في ملفين (channels_ar.json, channels_en.json) وتحديث يومي، ما عدا hot_now كاش 20 دقيقة
+// 2) القنوات — محفوظة في ملفين (channels_ar.json, channels_en.json) وتحديث يومي، ما عدا hot_now كاش 20 دقيقة + Stale Fallback
 app.get(['/chan', '/chan/:lang'], async (req, res) => {
   try {
     const topic = (req.query.topic || 'hot_now').toString();
     const type = (req.query.type || 'tv').toString();
     const lang = extractLang(req);
-    const data = await fetchAndCacheChannels(lang, type, topic);
+    const isHotNow = topic.toLowerCase() === 'hot_now';
+    const { data, cacheStatus } = await fetchAndCacheChannels(lang, type, topic);
 
     const base = getBaseUrl(req);
     const out = cloneData(data);
@@ -1121,41 +1205,61 @@ app.get(['/chan', '/chan/:lang'], async (req, res) => {
       (id) => `${base}/stream/${lang}?id=${encodeURIComponent(id)}`
     );
 
+    setCacheHeaders(res, cacheStatus, isHotNow ? 1200 : 3600);
     res.json(out);
   } catch (error) {
     res.status(500).json({ result: -1, error: 'فشل جلب القنوات', details: error.message });
   }
 });
 
-// 3) المباريات — كاش 5 دقائق + SingleFlight + جلب اسم القناة الحقيقي من ملفات الكاش
+// 3) المباريات — كاش 5 دقائق + SingleFlight + Stale Fallback + جلب أسماء القنوات الجديدة بالخلفية
 app.get(['/matches', '/matches/:lang'], async (req, res) => {
   try {
     const lang = extractLang(req);
     const cacheKey = `matches:${lang}`;
     let data = getMemCache(cacheKey);
+    let cacheStatus = 'HIT';
 
     if (!data) {
-      data = await singleFlight(cacheKey, async () => {
+      const fetched = await singleFlight(cacheKey, async () => {
         const recheck = getMemCache(cacheKey);
-        if (recheck) return recheck;
+        if (recheck) return { data: recheck, cacheStatus: 'HIT' };
 
-        const { sportUrl } = await getSettings();
-        const payload = buildBasePayload({ lang }, lang);
-        const freshData = await sendEncryptedPost(`${sportUrl}gm`, payload, lang);
-        setMemCache(cacheKey, freshData, CONFIG.MATCHES_TTL);
-        return freshData;
+        try {
+          const { sportUrl } = await getSettings();
+          const payload = buildBasePayload({ lang }, lang);
+          const freshData = await sendEncryptedPost(`${sportUrl}gm`, payload, lang);
+          setMemCache(cacheKey, freshData, CONFIG.MATCHES_TTL);
+          return { data: freshData, cacheStatus: 'MISS' };
+        } catch (err) {
+          const stale = getStaleMemCache(cacheKey);
+          if (stale) {
+            console.warn(`[stale-fallback] /matches (${lang}) استخدام آخر نسخة محفوظة:`, err.message);
+            return { data: stale, cacheStatus: 'STALE' };
+          }
+          throw err;
+        }
       });
+      data = fetched.data;
+      cacheStatus = fetched.cacheStatus;
     }
 
     const base = getBaseUrl(req);
     const out = cloneData(data);
+    const missingChannelIds = new Set();
 
     // إضافة url_d + استبدال title_channel باسم القناة الحقيقي من الملفات المحلية
-    injectMatchUrls(out, base, lang);
+    injectMatchUrls(out, base, lang, missingChannelIds);
+
+    // جلب أسماء القنوات الجديدة غير الموجودة بالملفات المحلية (مرة واحدة بالخلفية)
+    if (missingChannelIds.size > 0) {
+      resolveUnknownChannelsInBackground(missingChannelIds, lang);
+    }
 
     // تحويل التوقيت إلى إسطنبول
     convertTimesToIstanbul(out);
 
+    setCacheHeaders(res, cacheStatus, 300);
     res.json(out);
   } catch (error) {
     res.status(500).json({ result: -1, error: 'فشل جلب المباريات', details: error.message });
@@ -1183,6 +1287,8 @@ app.get(['/search', '/search/:lang'], async (req, res) => {
     const base = getBaseUrl(req);
     const list = searchLocalChannels(word, lang, base);
 
+    res.set('X-Cache-Status', 'LOCAL');
+    res.set('Cache-Control', 'public, max-age=120');
     res.json({
       result: 0,
       source: 'local',
@@ -1200,7 +1306,7 @@ app.get(['/search', '/search/:lang'], async (req, res) => {
   }
 });
 
-// 5) مسار السيرفرات والبث — كاش 5 دقائق + SingleFlight
+// 5) مسار السيرفرات والبث — كاش 5 دقائق + SingleFlight + Stale Fallback
 app.get(['/stream', '/stream/:lang'], async (req, res) => {
   try {
     const rawId = (req.query.id_live || req.query.id || '').trim();
@@ -1212,25 +1318,40 @@ app.get(['/stream', '/stream/:lang'], async (req, res) => {
     const [id, serverNumStr] = rawId.split('/');
     const serverIndex = serverNumStr ? parseInt(serverNumStr, 10) : null;
 
-    // جلب معلومات القناة (كاش 5 دقائق + SingleFlight)
+    // جلب معلومات القناة (كاش 5 دقائق + SingleFlight + Stale Fallback)
     const infoCacheKey = `stream_info:${lang}:${id}`;
     let infoData = getMemCache(infoCacheKey);
+    let infoCacheStatus = 'HIT';
 
     if (!infoData) {
-      infoData = await singleFlight(infoCacheKey, async () => {
+      const fetchedInfo = await singleFlight(infoCacheKey, async () => {
         const recheck = getMemCache(infoCacheKey);
-        if (recheck) return recheck;
+        if (recheck) return { data: recheck, cacheStatus: 'HIT' };
 
-        const { liveUrl } = await getSettings();
-        const fresh = await sendEncryptedPost(`${liveUrl}glasbi`, buildBasePayload({ id }, lang), lang);
-        setMemCache(infoCacheKey, fresh, CONFIG.STREAM_TTL);
-        if (fresh?.live) indexChannelNames(fresh.live, lang);
-        return fresh;
+        try {
+          const { liveUrl } = await getSettings();
+          const fresh = await sendEncryptedPost(`${liveUrl}glasbi`, buildBasePayload({ id }, lang), lang);
+          setMemCache(infoCacheKey, fresh, CONFIG.STREAM_TTL);
+          if (fresh?.live) indexChannelNames(fresh.live, lang);
+          return { data: fresh, cacheStatus: 'MISS' };
+        } catch (err) {
+          const stale = getStaleMemCache(infoCacheKey);
+          if (stale) {
+            console.warn(`[stale-fallback] /stream info (${id}) استخدام آخر نسخة محفوظة:`, err.message);
+            return { data: stale, cacheStatus: 'STALE' };
+          }
+          throw err;
+        }
       });
+      infoData = fetchedInfo.data;
+      infoCacheStatus = fetchedInfo.cacheStatus;
     }
 
     const liveInfo = infoData?.live;
-    if (!liveInfo) return res.json(infoData);
+    if (!liveInfo) {
+      setCacheHeaders(res, infoCacheStatus, 300);
+      return res.json(infoData);
+    }
 
     const baseUrl = getBaseUrl(req);
     const idLive = liveInfo.id_live || id;
@@ -1238,6 +1359,7 @@ app.get(['/stream', '/stream/:lang'], async (req, res) => {
 
     // الحالة 1: قائمة السيرفرات
     if (!serverIndex) {
+      setCacheHeaders(res, infoCacheStatus, 300);
       return res.json({
         result: 0,
         id_live: idLive,
@@ -1257,92 +1379,105 @@ app.get(['/stream', '/stream/:lang'], async (req, res) => {
       });
     }
 
-    // كاش 5 دقائق + SingleFlight لنتيجة رابط البث النهائي
+    // كاش 5 دقائق + SingleFlight + Stale Fallback لنتيجة رابط البث النهائي
     const streamCacheKey = `stream_res:${lang}:${idLive}:${serverIndex}`;
     let streamResult = getMemCache(streamCacheKey);
+    let streamCacheStatus = 'HIT';
 
     if (!streamResult) {
-      streamResult = await singleFlight(streamCacheKey, async () => {
+      const fetchedStream = await singleFlight(streamCacheKey, async () => {
         const recheck = getMemCache(streamCacheKey);
-        if (recheck) return recheck;
+        if (recheck) return { data: recheck, cacheStatus: 'HIT' };
 
-        const { redirectUrl } = await getSettings();
-        let resolved;
+        try {
+          const { redirectUrl } = await getSettings();
+          let resolved;
 
-        // 1. redirect -> glbr
-        if (selected.agent === 'redirect') {
-          resolved = await sendEncryptedPost(
-            `${redirectUrl}glbr`,
-            buildBasePayload({ id, url: selected.url, agent: selected.agent }, lang),
-            lang
-          );
-        }
-        // 2. double_redirect -> gp ثم glbdr
-        else if (selected.agent === 'double_redirect') {
-          const parsed = JSON.parse(selected.url);
-          const gpPayload = {
-            url: parsed.url,
-            headers: typeof parsed.headers === 'string'
-              ? parsed.headers
-              : JSON.stringify(parsed.headers || {}),
-            source: 'double_redirect'
-          };
-          if (parsed.iframe) gpPayload.iframe = parsed.iframe;
+          // 1. redirect -> glbr
+          if (selected.agent === 'redirect') {
+            resolved = await sendEncryptedPost(
+              `${redirectUrl}glbr`,
+              buildBasePayload({ id, url: selected.url, agent: selected.agent }, lang),
+              lang
+            );
+          }
+          // 2. double_redirect -> gp ثم glbdr
+          else if (selected.agent === 'double_redirect') {
+            const parsed = JSON.parse(selected.url);
+            const gpPayload = {
+              url: parsed.url,
+              headers: typeof parsed.headers === 'string'
+                ? parsed.headers
+                : JSON.stringify(parsed.headers || {}),
+              source: 'double_redirect'
+            };
+            if (parsed.iframe) gpPayload.iframe = parsed.iframe;
 
-          const gpData = await sendEncryptedPost(
-            `${redirectUrl}gp`,
-            buildBasePayload(gpPayload, lang),
-            lang
-          );
+            const gpData = await sendEncryptedPost(
+              `${redirectUrl}gp`,
+              buildBasePayload(gpPayload, lang),
+              lang
+            );
 
-          const proxyUrl = gpData?.data;
-          if (!proxyUrl || typeof proxyUrl !== 'string') {
-            return gpData;
+            const proxyUrl = gpData?.data;
+            if (!proxyUrl || typeof proxyUrl !== 'string') {
+              return { data: gpData, cacheStatus: 'MISS' };
+            }
+
+            const currentId = getOrCreateIdentity();
+            const currentHeaders = buildHeaders(currentId.chromeVersion, lang);
+
+            const rawRes = await axios.get(proxyUrl, {
+              headers: {
+                'User-Agent': currentHeaders['User-Agent'],
+                'Origin': currentHeaders['Origin'],
+                'Referer': currentHeaders['Referer']
+              },
+              responseType: 'text',
+              timeout: 15000
+            });
+
+            const rawData = typeof rawRes.data === 'string'
+              ? rawRes.data.trim()
+              : JSON.stringify(rawRes.data);
+
+            resolved = await sendEncryptedPost(
+              `${redirectUrl}glbdr`,
+              buildBasePayload({
+                id,
+                url: selected.url,
+                agent: 'double_redirect',
+                raw_data: rawData
+              }, lang),
+              lang
+            );
+          }
+          // 3. أي نوع آخر
+          else {
+            resolved = {
+              result: 0,
+              server: selected.server,
+              agent: selected.agent,
+              data: selected.url
+            };
           }
 
-          const currentId = getOrCreateIdentity();
-          const currentHeaders = buildHeaders(currentId.chromeVersion, lang);
-
-          const rawRes = await axios.get(proxyUrl, {
-            headers: {
-              'User-Agent': currentHeaders['User-Agent'],
-              'Origin': currentHeaders['Origin'],
-              'Referer': currentHeaders['Referer']
-            },
-            responseType: 'text',
-            timeout: 15000
-          });
-
-          const rawData = typeof rawRes.data === 'string'
-            ? rawRes.data.trim()
-            : JSON.stringify(rawRes.data);
-
-          resolved = await sendEncryptedPost(
-            `${redirectUrl}glbdr`,
-            buildBasePayload({
-              id,
-              url: selected.url,
-              agent: 'double_redirect',
-              raw_data: rawData
-            }, lang),
-            lang
-          );
+          setMemCache(streamCacheKey, resolved, CONFIG.STREAM_TTL);
+          return { data: resolved, cacheStatus: 'MISS' };
+        } catch (err) {
+          const stale = getStaleMemCache(streamCacheKey);
+          if (stale) {
+            console.warn(`[stale-fallback] /stream res (${idLive}/${serverIndex}) استخدام آخر نسخة محفوظة:`, err.message);
+            return { data: stale, cacheStatus: 'STALE' };
+          }
+          throw err;
         }
-        // 3. أي نوع آخر
-        else {
-          resolved = {
-            result: 0,
-            server: selected.server,
-            agent: selected.agent,
-            data: selected.url
-          };
-        }
-
-        setMemCache(streamCacheKey, resolved, CONFIG.STREAM_TTL);
-        return resolved;
       });
+      streamResult = fetchedStream.data;
+      streamCacheStatus = fetchedStream.cacheStatus;
     }
 
+    setCacheHeaders(res, streamCacheStatus, 300);
     return res.json(streamResult);
   } catch (error) {
     res.status(500).json({ result: -1, error: error.message });
