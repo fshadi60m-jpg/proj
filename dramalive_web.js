@@ -129,6 +129,27 @@ function setMemCache(key, data, ttl) {
 const tagsStore = new Map();       // lang -> { date, updatedAt, types: { [type]: data } }
 const channelsStore = new Map();   // lang -> { date, updatedAt, topics: { [`${type}:${topic}`]: { date, updatedAt, data } } }
 const channelNameIndex = new Map();// lang -> Map(channelId -> channelName)
+const channelSearchIndex = new Map();// lang -> Map(channelId -> { id_live, name, img_url, searchKey })
+
+// تطبيع النص للبحث السريع (يدعم العربية والإنجليزية)
+function normalizeSearchText(str) {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '') // إزالة التشكيل
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getLangSearchMap(lang) {
+  if (!channelSearchIndex.has(lang)) {
+    channelSearchIndex.set(lang, new Map());
+  }
+  return channelSearchIndex.get(lang);
+}
 const pendingWrites = new Map();   // filePath -> timer
 
 function getTagFilePath(lang) {
@@ -181,9 +202,11 @@ function getLangNameMap(lang) {
 
 function indexChannelNames(obj, lang) {
   if (!obj || typeof obj !== 'object') return;
-  const map = getLangNameMap(lang);
+  const nameMap = getLangNameMap(lang);
+  const searchMap = getLangSearchMap(lang);
   const idFields = ['id_live', 'channel_id', 'id'];
   const nameFields = ['name', 'title', 'name_ar', 'name_en', 'channel_name', 'channel_title'];
+  const imgFields = ['img_url', 'image', 'logo', 'img'];
 
   const walk = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -208,9 +231,23 @@ function indexChannelNames(obj, lang) {
           break;
         }
       }
-      // نخزن الاسم فقط إذا لم يكن نفس المعرف أو لم يكن موجوداً مسبقاً
+      let img = '';
+      for (const f of imgFields) {
+        if (node[f] !== undefined && node[f] !== null && String(node[f]).trim() !== '') {
+          img = String(node[f]).trim();
+          break;
+        }
+      }
+
       if (name && name !== id && !name.startsWith('live_tv_')) {
-        map.set(id, name);
+        nameMap.set(id, name);
+        const existing = searchMap.get(id);
+        searchMap.set(id, {
+          id_live: id,
+          name,
+          img_url: img || existing?.img_url || '',
+          searchKey: normalizeSearchText(`${name} ${id}`)
+        });
       }
     }
 
@@ -220,6 +257,49 @@ function indexChannelNames(obj, lang) {
   };
 
   walk(obj);
+}
+
+// البحث المحلي الفوري من فهرس ملفات القنوات المخزنة (بدون أي طلب خارجي)
+function searchLocalChannels(word, lang, baseUrl) {
+  const normQuery = normalizeSearchText(word);
+  if (!normQuery) return [];
+  const tokens = normQuery.split(' ').filter(Boolean);
+  const results = [];
+  const seen = new Set();
+
+  // ترتيب البحث: اللغة المطلوبة أولاً ثم العربية فالإنجليزية ثم أي لغة أخرى
+  const langOrder = [lang, ...SUPPORTED_FILE_LANGS.filter((l) => l !== lang)];
+  for (const l of channelSearchIndex.keys()) {
+    if (!langOrder.includes(l)) langOrder.push(l);
+  }
+
+  for (const l of langOrder) {
+    const map = channelSearchIndex.get(l);
+    if (!map) continue;
+    for (const item of map.values()) {
+      if (seen.has(item.id_live)) continue;
+      if (tokens.every((t) => item.searchKey.includes(t))) {
+        seen.add(item.id_live);
+        results.push({
+          id_live: item.id_live,
+          name: item.name,
+          img_url: item.img_url,
+          url_d: `${baseUrl}/stream/${lang}?id=${encodeURIComponent(item.id_live)}`
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => {
+    const aNorm = normalizeSearchText(a.name);
+    const bNorm = normalizeSearchText(b.name);
+    const aStarts = aNorm.startsWith(normQuery) ? 0 : 1;
+    const bStarts = bNorm.startsWith(normQuery) ? 0 : 1;
+    if (aStarts !== bStarts) return aStarts - bStarts;
+    return a.name.localeCompare(b.name, 'ar', { sensitivity: 'base' });
+  });
+
+  return results;
 }
 
 // البحث عن اسم القناة من ملفات الكاش المفهرسة
@@ -1082,7 +1162,7 @@ app.get(['/matches', '/matches/:lang'], async (req, res) => {
   }
 });
 
-// 4) البحث — كاش خفيف دقيقة + SingleFlight
+// 4) البحث — محلي فوري من ملفات القنوات المخزنة (بدون أي طلب خارجي)
 app.get(['/search', '/search/:lang'], async (req, res) => {
   try {
     const word = (req.query.q || req.query.word || '').trim();
@@ -1094,28 +1174,18 @@ app.get(['/search', '/search/:lang'], async (req, res) => {
     }
 
     const lang = extractLang(req);
-    const cacheKey = `search:${lang}:${word.toLowerCase()}`;
-    let data = getMemCache(cacheKey);
 
-    if (!data) {
-      data = await singleFlight(cacheKey, async () => {
-        const recheck = getMemCache(cacheKey);
-        if (recheck) return recheck;
-
-        const { liveUrl } = await getSettings();
-        const payload = buildBasePayload({ word }, lang);
-        const freshData = await sendEncryptedPost(`${liveUrl}sl`, payload, lang);
-        setMemCache(cacheKey, freshData, CONFIG.SEARCH_TTL);
-        indexChannelNames(freshData, lang);
-        return freshData;
-      });
+    // إذا الفهرس فارغ تماماً (أول تشغيل)، شغّل المزامنة في الخلفية
+    if (channelSearchIndex.size === 0) {
+      syncDailyData(false);
     }
 
     const base = getBaseUrl(req);
-    const list = extractSearchItems(data, base, lang);
+    const list = searchLocalChannels(word, lang, base);
 
     res.json({
       result: 0,
+      source: 'local',
       word,
       lang,
       total: list.length,
