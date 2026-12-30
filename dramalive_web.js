@@ -1,6 +1,9 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
 
 const app = express.Router();
 
@@ -12,6 +15,10 @@ const DEFAULT_LIVE_URL = 'https://li.highperformanceconnect.shop/api/live/livedr
 const DEFAULT_SPORT_URL = 'https://sp.highperformanceconnect.shop/sport/';
 const DEFAULT_REDIRECT_URL = 'https://re.highperformanceconnect.shop/redirect/';
 
+// مجلد ملفات الكاش المحلية
+const CACHE_DIR = path.join(__dirname, 'dramalive_cache');
+const SUPPORTED_FILE_LANGS = ['ar', 'en'];
+
 // خريطة اللغات -> الدول/المناطق
 const LANG_REGION_MAP = {
   ar: { region: 'MENA', country: 'SA' },
@@ -22,17 +29,273 @@ const LANG_REGION_MAP = {
   es: { region: 'ES',   country: 'ES' }
 };
 
-// ================== إعدادات مكافحة الحظر ==================
+// ================== إعدادات الكاش ومكافحة الحظر ==================
 const CONFIG = {
-  CACHE_TTL: 60 * 60 * 1000,
-  IDENTITY_TTL: 10 * 60 * 1000,
-  RESPONSE_CACHE_TTL: 30 * 1000,
-  MIN_REQUEST_INTERVAL: 400,
-  MAX_CONCURRENT: 2,
+  SETTINGS_TTL: 60 * 60 * 1000,      // ساعة للإعدادات
+  IDENTITY_TTL: 10 * 60 * 1000,      // 10 دقائق للهوية
+  DAILY_TTL: 24 * 60 * 60 * 1000,    // يوم كامل للأقسام والقنوات الثابتة
+  HOT_NOW_TTL: 20 * 60 * 1000,       // 20 دقيقة لقسم hot_now
+  MATCHES_TTL: 5 * 60 * 1000,        // 5 دقائق للمباريات
+  STREAM_TTL: 5 * 60 * 1000,         // 5 دقائق للبث والسيرفرات
+  SEARCH_TTL: 60 * 1000,             // دقيقة واحدة للبحث
+  MAX_MEM_CACHE: 500,                // الحد الأقصى لعناصر كاش الذاكرة
+  MIN_REQUEST_INTERVAL: 400,         // أقل فاصل بين الطلبات لنفس السيرفر
   REQUEST_TIMEOUT: 15000,
   MAX_RETRIES: 2,
-  RETRY_BASE_DELAY: 800
+  RETRY_BASE_DELAY: 800,
+  DAILY_SYNC_CHECK_INTERVAL: 60 * 60 * 1000 // فحص كل ساعة إذا دخل يوم جديد
 };
+
+// ================== أدوات مساعدة عامة ==================
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function cloneData(data) {
+  if (typeof structuredClone === 'function') {
+    try { return structuredClone(data); } catch {}
+  }
+  return JSON.parse(JSON.stringify(data));
+}
+
+// تاريخ اليوم بتوقيت إسطنبول (YYYY-MM-DD)
+function getTodayKey() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Istanbul',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function isDailyFresh(entry) {
+  if (!entry || !entry.updatedAt) return false;
+  if (entry.date && entry.date !== getTodayKey()) return false;
+  return Date.now() - entry.updatedAt < CONFIG.DAILY_TTL;
+}
+
+// ================== نظام الطلب الواحد (SingleFlight) ==================
+// لو 100 شخص طلبوا نفس المسار بنفس اللحظة -> يرسل طلب واحد فقط والباقي ينتظر النتيجة
+const inflightRequests = new Map();
+
+function singleFlight(key, taskFn) {
+  if (inflightRequests.has(key)) {
+    return inflightRequests.get(key);
+  }
+
+  const promise = Promise.resolve()
+    .then(() => taskFn())
+    .finally(() => {
+      inflightRequests.delete(key);
+    });
+
+  inflightRequests.set(key, promise);
+  return promise;
+}
+
+// ================== كاش الذاكرة السريع ==================
+const memoryCache = new Map();
+
+function getMemCache(key) {
+  const entry = memoryCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt > Date.now()) return entry.data;
+  memoryCache.delete(key);
+  return null;
+}
+
+function setMemCache(key, data, ttl) {
+  if (data === undefined || data === null) return;
+  memoryCache.set(key, { data, expiresAt: Date.now() + ttl });
+
+  if (memoryCache.size > CONFIG.MAX_MEM_CACHE) {
+    const now = Date.now();
+    for (const [k, v] of memoryCache) {
+      if (v.expiresAt <= now) memoryCache.delete(k);
+    }
+    // إذا لا يزال ممتلئاً احذف الأقدم
+    while (memoryCache.size > CONFIG.MAX_MEM_CACHE) {
+      const oldestKey = memoryCache.keys().next().value;
+      memoryCache.delete(oldestKey);
+    }
+  }
+}
+
+// ================== التخزين المحلي (ملفات JSON) + فهرس أسماء القنوات ==================
+// ملفين للأقسام: tags_ar.json, tags_en.json
+// ملفين للقنوات: channels_ar.json, channels_en.json
+const tagsStore = new Map();       // lang -> { date, updatedAt, types: { [type]: data } }
+const channelsStore = new Map();   // lang -> { date, updatedAt, topics: { [`${type}:${topic}`]: { date, updatedAt, data } } }
+const channelNameIndex = new Map();// lang -> Map(channelId -> channelName)
+const pendingWrites = new Map();   // filePath -> timer
+
+function getTagFilePath(lang) {
+  return path.join(CACHE_DIR, `tags_${lang}.json`);
+}
+function getChannelFilePath(lang) {
+  return path.join(CACHE_DIR, `channels_${lang}.json`);
+}
+
+function ensureCacheDirSync() {
+  try {
+    if (!fs.existsSync(CACHE_DIR)) {
+      fs.mkdirSync(CACHE_DIR, { recursive: true });
+    }
+  } catch (err) {
+    console.warn('[cache] تعذر إنشاء مجلد الكاش:', err.message);
+  }
+}
+
+// كتابة ذرية (Atomic) لتجنب تلف الملفات عند التزامن
+async function writeJsonAtomic(filePath, dataObj) {
+  try {
+    await fsp.mkdir(CACHE_DIR, { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.writeFile(tmpPath, JSON.stringify(dataObj), 'utf8');
+    await fsp.rename(tmpPath, filePath);
+  } catch (err) {
+    console.warn(`[cache] فشل حفظ الملف ${path.basename(filePath)}:`, err.message);
+  }
+}
+
+// حفظ مؤجل خفيف (Debounce) لتجميع التحديثات المتتالية بكتابة واحدة على القرص
+function scheduleFileWrite(filePath, dataGetter) {
+  if (pendingWrites.has(filePath)) return;
+  const timer = setTimeout(() => {
+    pendingWrites.delete(filePath);
+    writeJsonAtomic(filePath, dataGetter());
+  }, 500);
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingWrites.set(filePath, timer);
+}
+
+// فهرسة أسماء القنوات داخل الذاكرة للوصول الفوري O(1)
+function getLangNameMap(lang) {
+  if (!channelNameIndex.has(lang)) {
+    channelNameIndex.set(lang, new Map());
+  }
+  return channelNameIndex.get(lang);
+}
+
+function indexChannelNames(obj, lang) {
+  if (!obj || typeof obj !== 'object') return;
+  const map = getLangNameMap(lang);
+  const idFields = ['id_live', 'channel_id', 'id'];
+  const nameFields = ['name', 'title', 'name_ar', 'name_en', 'channel_name', 'channel_title'];
+
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    let id = null;
+    for (const f of idFields) {
+      if (node[f] !== undefined && node[f] !== null && String(node[f]).trim() !== '') {
+        id = String(node[f]).trim();
+        break;
+      }
+    }
+
+    if (id) {
+      let name = null;
+      for (const f of nameFields) {
+        if (node[f] !== undefined && node[f] !== null && String(node[f]).trim() !== '') {
+          name = String(node[f]).trim();
+          break;
+        }
+      }
+      // نخزن الاسم فقط إذا لم يكن نفس المعرف أو لم يكن موجوداً مسبقاً
+      if (name && name !== id && !name.startsWith('live_tv_')) {
+        map.set(id, name);
+      }
+    }
+
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  };
+
+  walk(obj);
+}
+
+// البحث عن اسم القناة من ملفات الكاش المفهرسة
+function resolveChannelName(channelId, lang) {
+  if (!channelId) return null;
+  const key = String(channelId).trim();
+  if (!key) return null;
+
+  // 1) اللغة المطلوبة أولاً
+  const preferredMap = channelNameIndex.get(lang);
+  if (preferredMap?.has(key)) return preferredMap.get(key);
+
+  // 2) اللغة العربية ثم الإنجليزية
+  for (const fallbackLang of SUPPORTED_FILE_LANGS) {
+    if (fallbackLang === lang) continue;
+    const m = channelNameIndex.get(fallbackLang);
+    if (m?.has(key)) return m.get(key);
+  }
+
+  // 3) أي لغة أخرى مفهرسة في الذاكرة
+  for (const [l, m] of channelNameIndex) {
+    if (l === lang || SUPPORTED_FILE_LANGS.includes(l)) continue;
+    if (m.has(key)) return m.get(key);
+  }
+
+  return null;
+}
+
+// تحميل الملفات المحلية عند تشغيل السيرفر
+function loadLocalStoresSync() {
+  ensureCacheDirSync();
+
+  for (const lang of SUPPORTED_FILE_LANGS) {
+    // تحميل ملف الأقسام
+    try {
+      const tagPath = getTagFilePath(lang);
+      if (fs.existsSync(tagPath)) {
+        const parsed = JSON.parse(fs.readFileSync(tagPath, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          tagsStore.set(lang, {
+            date: parsed.date || '',
+            updatedAt: parsed.updatedAt || 0,
+            types: parsed.types || {}
+          });
+        }
+      }
+    } catch (err) {
+      console.warn(`[cache] تعذر قراءة tags_${lang}.json:`, err.message);
+    }
+
+    // تحميل ملف القنوات وفهرسة أسمائها فوراً
+    try {
+      const chanPath = getChannelFilePath(lang);
+      if (fs.existsSync(chanPath)) {
+        const parsed = JSON.parse(fs.readFileSync(chanPath, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          const storeObj = {
+            date: parsed.date || '',
+            updatedAt: parsed.updatedAt || 0,
+            topics: parsed.topics || {}
+          };
+          channelsStore.set(lang, storeObj);
+
+          for (const topicKey of Object.keys(storeObj.topics)) {
+            const entry = storeObj.topics[topicKey];
+            if (entry?.data) indexChannelNames(entry.data, lang);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[cache] تعذر قراءة channels_${lang}.json:`, err.message);
+    }
+  }
+}
+
+loadLocalStoresSync();
 
 // ================== الهيدرز ==================
 function buildHeaders(chromeVersion = 159, lang = 'en') {
@@ -43,7 +306,9 @@ function buildHeaders(chromeVersion = 159, lang = 'en') {
     'Referer': 'https://web.dramalive.cc/',
     'User-Agent': ua,
     'Accept': '*/*',
-    'Accept-Language': lang === 'ar' ? 'ar-SA,ar;q=0.9,en;q=0.8' : `${lang},${lang}-${(LANG_REGION_MAP[lang]?.country) || 'US'};q=0.9,en;q=0.8`,
+    'Accept-Language': lang === 'ar'
+      ? 'ar-SA,ar;q=0.9,en;q=0.8'
+      : `${lang},${lang}-${(LANG_REGION_MAP[lang]?.country) || 'US'};q=0.9,en;q=0.8`,
     'Sec-Fetch-Dest': 'empty',
     'Sec-Fetch-Mode': 'cors',
     'Sec-Fetch-Site': 'cross-site',
@@ -103,6 +368,7 @@ function encryptPayload(dataObj) {
   encrypted += cipher.final('base64');
   return `${encrypted}:${iv.toString('base64')}`;
 }
+
 function decryptResponse(encryptedText) {
   if (typeof encryptedText !== 'string' || !encryptedText.includes(':')) return encryptedText;
   const [cipherBase64, ivBase64] = encryptedText.trim().split(':');
@@ -153,34 +419,19 @@ function getQueue(host) {
   if (!hostQueues.has(host)) hostQueues.set(host, { chain: Promise.resolve(), lastRun: 0, active: 0 });
   return hostQueues.get(host);
 }
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 function enqueueForHost(url, taskFn) {
   const host = getHost(url);
   const q = getQueue(host);
-  q.chain = q.chain.then(async () => {
+  const run = q.chain.then(async () => {
     const wait = CONFIG.MIN_REQUEST_INTERVAL - (Date.now() - q.lastRun);
     if (wait > 0) await sleep(wait);
     q.active++;
     try { return await taskFn(); }
     finally { q.lastRun = Date.now(); q.active--; }
   });
-  return q.chain;
-}
-
-// ================== كاش ==================
-const responseCache = new Map();
-function getCache(key) {
-  const entry = responseCache.get(key);
-  if (entry && entry.expiresAt > Date.now()) return entry.data;
-  if (entry) responseCache.delete(key);
-  return null;
-}
-function setCache(key, data, ttl = CONFIG.RESPONSE_CACHE_TTL) {
-  responseCache.set(key, { data, expiresAt: Date.now() + ttl });
-  if (responseCache.size > 200) {
-    const now = Date.now();
-    for (const [k, v] of responseCache) if (v.expiresAt <= now) responseCache.delete(k);
-  }
+  // منع تعطل السلسلة عند حدوث خطأ في طلب سابق
+  q.chain = run.catch(() => {});
+  return run;
 }
 
 // ================== إرسال الطلب ==================
@@ -228,31 +479,226 @@ let settingsCache = {
   redirectUrl: DEFAULT_REDIRECT_URL,
   updatedAt: 0
 };
+
 async function getSettings(forceRefresh = false) {
-  const isExpired = Date.now() - settingsCache.updatedAt > CONFIG.CACHE_TTL;
-  if (!forceRefresh && !isExpired && settingsCache.liveUrl && settingsCache.sportUrl && settingsCache.redirectUrl) return settingsCache;
+  const isExpired = Date.now() - settingsCache.updatedAt > CONFIG.SETTINGS_TTL;
+  if (!forceRefresh && !isExpired && settingsCache.liveUrl && settingsCache.sportUrl && settingsCache.redirectUrl) {
+    return settingsCache;
+  }
+
+  return singleFlight('settings:gs', async () => {
+    const stillExpired = Date.now() - settingsCache.updatedAt > CONFIG.SETTINGS_TTL;
+    if (!forceRefresh && !stillExpired) return settingsCache;
+
+    try {
+      const data = await sendEncryptedPost(GS_URL, buildBasePayload({}, 'en'), 'en');
+      const serverSettings = data?.settings?.serverSettingsModel;
+      if (serverSettings) {
+        settingsCache = {
+          mainServer: serverSettings.server_url || DEFAULT_MAIN_SERVER,
+          liveUrl: serverSettings.live_url || DEFAULT_LIVE_URL,
+          sportUrl: serverSettings.sport_server_url || DEFAULT_SPORT_URL,
+          redirectUrl: serverSettings.redirect_url || DEFAULT_REDIRECT_URL,
+          updatedAt: Date.now()
+        };
+      }
+    } catch (err) {
+      console.warn('تعذر تحديث الإعدادات من /gs، سيتم استخدام الروابط الافتراضية:', err.message);
+    }
+    return settingsCache;
+  });
+}
+
+// ================== دوال جلب وتخزين الأقسام والقنوات يومياً ==================
+async function fetchAndCacheTags(lang, type = 'tv', forceRefresh = false) {
+  const fileLang = SUPPORTED_FILE_LANGS.includes(lang) ? lang : null;
+
+  if (fileLang) {
+    const store = tagsStore.get(fileLang);
+    const entry = store?.types?.[type];
+    if (!forceRefresh && entry && isDailyFresh(entry)) {
+      return entry.data;
+    }
+  } else {
+    const memKey = `tag:${type}:${lang}`;
+    const cached = getMemCache(memKey);
+    if (!forceRefresh && cached) return cached;
+  }
+
+  return singleFlight(`tag:${type}:${lang}`, async () => {
+    // إعادة الفحص بعد دخول الطابور
+    if (fileLang) {
+      const store = tagsStore.get(fileLang);
+      const entry = store?.types?.[type];
+      if (!forceRefresh && entry && isDailyFresh(entry)) return entry.data;
+    } else {
+      const cached = getMemCache(`tag:${type}:${lang}`);
+      if (!forceRefresh && cached) return cached;
+    }
+
+    const { liveUrl } = await getSettings();
+    const payload = buildBasePayload({ type }, lang);
+    const data = await sendEncryptedPost(`${liveUrl}glt`, payload, lang);
+
+    if (fileLang) {
+      const today = getTodayKey();
+      const now = Date.now();
+      const store = tagsStore.get(fileLang) || { date: today, updatedAt: now, types: {} };
+      store.date = today;
+      store.updatedAt = now;
+      store.types[type] = { date: today, updatedAt: now, data };
+      tagsStore.set(fileLang, store);
+      scheduleFileWrite(getTagFilePath(fileLang), () => tagsStore.get(fileLang));
+    } else {
+      setMemCache(`tag:${type}:${lang}`, data, CONFIG.DAILY_TTL);
+    }
+
+    return data;
+  });
+}
+
+async function fetchAndCacheChannels(lang, type = 'tv', topic = 'hot_now', forceRefresh = false) {
+  const isHotNow = String(topic).toLowerCase() === 'hot_now';
+  const topicKey = `${type}:${topic}`;
+
+  // قسم hot_now: كاش بالذاكرة لمدة 20 دقيقة فقط
+  if (isHotNow) {
+    const memKey = `chan:${topicKey}:${lang}`;
+    const cached = getMemCache(memKey);
+    if (!forceRefresh && cached) return cached;
+
+    return singleFlight(memKey, async () => {
+      const recheck = getMemCache(memKey);
+      if (!forceRefresh && recheck) return recheck;
+
+      const { liveUrl } = await getSettings();
+      const payload = buildBasePayload({ type, topic }, lang);
+      const data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
+
+      setMemCache(memKey, data, CONFIG.HOT_NOW_TTL);
+      indexChannelNames(data, lang);
+      return data;
+    });
+  }
+
+  // باقي الأقسام: حفظ في ملفين محليين (عربي / إنجليزي) وتحديث يومي مرة واحدة
+  const fileLang = SUPPORTED_FILE_LANGS.includes(lang) ? lang : null;
+
+  if (fileLang) {
+    const store = channelsStore.get(fileLang);
+    const entry = store?.topics?.[topicKey];
+    if (!forceRefresh && entry && isDailyFresh(entry)) {
+      return entry.data;
+    }
+  } else {
+    const memKey = `chan:${topicKey}:${lang}`;
+    const cached = getMemCache(memKey);
+    if (!forceRefresh && cached) return cached;
+  }
+
+  return singleFlight(`chan:${topicKey}:${lang}`, async () => {
+    if (fileLang) {
+      const store = channelsStore.get(fileLang);
+      const entry = store?.topics?.[topicKey];
+      if (!forceRefresh && entry && isDailyFresh(entry)) return entry.data;
+    } else {
+      const cached = getMemCache(`chan:${topicKey}:${lang}`);
+      if (!forceRefresh && cached) return cached;
+    }
+
+    const { liveUrl } = await getSettings();
+    const payload = buildBasePayload({ type, topic }, lang);
+    const data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
+
+    if (fileLang) {
+      const today = getTodayKey();
+      const now = Date.now();
+      const store = channelsStore.get(fileLang) || { date: today, updatedAt: now, topics: {} };
+      store.date = today;
+      store.updatedAt = now;
+      store.topics[topicKey] = { date: today, updatedAt: now, data };
+      channelsStore.set(fileLang, store);
+      indexChannelNames(data, fileLang);
+      scheduleFileWrite(getChannelFilePath(fileLang), () => channelsStore.get(fileLang));
+    } else {
+      setMemCache(`chan:${topicKey}:${lang}`, data, CONFIG.DAILY_TTL);
+      indexChannelNames(data, lang);
+    }
+
+    return data;
+  });
+}
+
+// استخراج معرّفات الأقسام من استجابة /tag للمزامنة اليومية
+function extractTopicIds(tagData) {
+  const topics = new Set();
+  const idFields = ['id_topic', 'topic', 'id'];
+
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    for (const f of idFields) {
+      if (node[f] !== undefined && node[f] !== null && String(node[f]).trim() !== '') {
+        const val = String(node[f]).trim();
+        if (val.toLowerCase() !== 'hot_now') topics.add(val);
+        break;
+      }
+    }
+    for (const k of Object.keys(node)) walk(node[k]);
+  };
+
+  walk(tagData);
+  return Array.from(topics);
+}
+
+// مزامنة يومية تلقائية للأقسام والقنوات (ar & en) مرة واحدة باليوم فقط
+let isSyncRunning = false;
+async function syncDailyData(forceRefresh = false) {
+  if (isSyncRunning) return;
+  isSyncRunning = true;
+
   try {
-    const data = await sendEncryptedPost(GS_URL, buildBasePayload({}, 'en'), 'en');
-    const serverSettings = data?.settings?.serverSettingsModel;
-    if (serverSettings) {
-      settingsCache = {
-        mainServer: serverSettings.server_url || DEFAULT_MAIN_SERVER,
-        liveUrl: serverSettings.live_url || DEFAULT_LIVE_URL,
-        sportUrl: serverSettings.sport_server_url || DEFAULT_SPORT_URL,
-        redirectUrl: serverSettings.redirect_url || DEFAULT_REDIRECT_URL,
-        updatedAt: Date.now()
-      };
+    for (const lang of SUPPORTED_FILE_LANGS) {
+      const tagStore = tagsStore.get(lang);
+      const chanStore = channelsStore.get(lang);
+      const needTags = forceRefresh || !isDailyFresh(tagStore?.types?.tv);
+      const needChans = forceRefresh || !isDailyFresh(chanStore);
+
+      if (!needTags && !needChans) continue;
+
+      const tagData = await fetchAndCacheTags(lang, 'tv', forceRefresh);
+      const topicIds = extractTopicIds(tagData);
+
+      for (const topicId of topicIds) {
+        try {
+          await fetchAndCacheChannels(lang, 'tv', topicId, forceRefresh);
+        } catch (err) {
+          console.warn(`[daily-sync] تعذر تحديث قسم ${topicId} (${lang}):`, err.message);
+        }
+      }
     }
   } catch (err) {
-    console.warn('تعذر تحديث الإعدادات من /gs، سيتم استخدام الروابط الافتراضية:', err.message);
+    console.warn('[daily-sync] خطأ في المزامنة اليومية:', err.message);
+  } finally {
+    isSyncRunning = false;
   }
-  return settingsCache;
 }
+
+// تشغيل فحص يومي بالخلفية بدون تعطيل بدء السيرفر
+const initSyncTimer = setTimeout(() => { syncDailyData(false); }, 3000);
+if (typeof initSyncTimer.unref === 'function') initSyncTimer.unref();
+
+const dailyInterval = setInterval(() => { syncDailyData(false); }, CONFIG.DAILY_SYNC_CHECK_INTERVAL);
+if (typeof dailyInterval.unref === 'function') dailyInterval.unref();
 
 // ================== أدوات الروابط ==================
 function getBaseUrl(req) {
   return `${req.protocol}://${req.get('host')}${req.baseUrl}`;
 }
+
 function injectUrlDeep(obj, idFields, urlBuilder) {
   if (!obj || typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
@@ -274,48 +720,52 @@ function injectUrlDeep(obj, idFields, urlBuilder) {
 }
 
 // ================== دالة مخصصة لمسار /matches ==================
-// تفضّل channel_id / channel / id_live أولاً، ثم id كـ fallback
-// وتضيف title_channel (اسم القناة الصحيح)
+// تضيف url_d وتستبدل id القناة في title_channel باسم القناة الحقيقي من ملفات الكاش المحلية
 function injectMatchUrls(obj, baseUrl, lang) {
   if (!obj || typeof obj !== 'object') return;
 
   if (Array.isArray(obj)) {
     for (const item of obj) {
       if (item && typeof item === 'object') {
-        // الأولوية: channel_id → channel → id_live → id (fallback)
         const idFields = ['channel_id', 'channel', 'id_live', 'id'];
         let id = null;
         for (const f of idFields) {
           if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
-            id = item[f]; break;
+            id = String(item[f]).trim();
+            break;
           }
         }
+
         if (id) {
           try {
             item.url_d = `${baseUrl}/stream/${lang}?id=${encodeURIComponent(id)}`;
           } catch {}
         }
 
-        // ✅ إضافة title_channel — اسم القناة الصحيح
-        const channelNameFields = [
-          'channel_name', 'channel_title', 'name_channel',
-          'channel', 'channelName', 'channelTitle'
-        ];
-        let channelName = null;
-        for (const f of channelNameFields) {
-          if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
-            channelName = String(item[f]).trim(); break;
+        // 1) الأولوية القصوى: اسم القناة الحقيقي من ملفات القنوات المفهرسة محلياً
+        let channelName = resolveChannelName(id, lang);
+
+        // 2) إذا لم يوجد بالملف المحلي، افحص حقول الاسم داخل العنصر نفسه (مع تجاهل الـ ID)
+        if (!channelName) {
+          const channelNameFields = [
+            'channel_name', 'channel_title', 'name_channel',
+            'channelName', 'channelTitle', 'name', 'title', 'name_ar', 'name_en'
+          ];
+          for (const f of channelNameFields) {
+            const val = item[f];
+            if (val !== undefined && val !== null) {
+              const s = String(val).trim();
+              if (s && s !== id && !s.startsWith('live_tv_')) {
+                channelName = s;
+                break;
+              }
+            }
           }
         }
 
-        // fallback: name أو title
-        if (!channelName) {
-          const fallbackFields = ['name', 'title', 'name_ar', 'name_en'];
-          for (const f of fallbackFields) {
-            if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
-              channelName = String(item[f]).trim(); break;
-            }
-          }
+        // 3) Fallback أخير إذا لم يُعثر على اسم في أي مكان
+        if (!channelName && id) {
+          channelName = id;
         }
 
         if (channelName) {
@@ -350,7 +800,6 @@ function convertTimesToIstanbul(obj) {
   }
 
   const timeKeys = ['date', 'match_date', 'start_time', 'time', 'datetime'];
-
   for (const k of timeKeys) {
     if (obj[k] !== undefined && obj[k] !== null) {
       obj[k] = convertTimeStringToIstanbul(obj[k]);
@@ -367,14 +816,11 @@ function convertTimeStringToIstanbul(value) {
   const s = value.trim();
 
   const cityTimeRegex = /^\(?\s*([A-Za-z_]+)?\s*(\d{1,2}):(\d{2})\s*\)?$/;
-
   const match = s.match(cityTimeRegex);
   if (!match) {
     try {
       const d = new Date(s);
-      if (!isNaN(d.getTime())) {
-        return formatDateIstanbul(d);
-      }
+      if (!isNaN(d.getTime())) return formatDateIstanbul(d);
     } catch {}
     return value;
   }
@@ -382,7 +828,6 @@ function convertTimeStringToIstanbul(value) {
   const city = match[1];
   const hour = parseInt(match[2], 10);
   const minute = parseInt(match[3], 10);
-
   const now = new Date();
 
   const cityToTimezone = {
@@ -410,13 +855,10 @@ function convertTimeStringToIstanbul(value) {
     sourceTZ = cityToTimezone[city];
   } else if (city) {
     sourceTZ = 'Europe/Istanbul';
-  } else {
-    sourceTZ = 'UTC';
   }
 
   try {
     const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00`;
-
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone: sourceTZ,
       year: 'numeric',
@@ -429,14 +871,12 @@ function convertTimeStringToIstanbul(value) {
     });
 
     const assumedUtc = new Date(`${dateStr}Z`);
-
     const parts = formatter.formatToParts(assumedUtc);
     const sourceParts = {};
     for (const p of parts) sourceParts[p.type] = p.value;
 
     const sourceAsUtc = new Date(`${sourceParts.year}-${sourceParts.month}-${sourceParts.day}T${sourceParts.hour}:${sourceParts.minute}:${sourceParts.second}Z`);
     const offsetMs = assumedUtc.getTime() - sourceAsUtc.getTime();
-
     const realUtc = new Date(assumedUtc.getTime() + offsetMs);
 
     return formatDateIstanbul(realUtc);
@@ -445,7 +885,6 @@ function convertTimeStringToIstanbul(value) {
   }
 }
 
-// تنسيق الوقت فقط بتوقيت إسطنبول (HH:MM)
 function formatDateIstanbul(date) {
   try {
     const formatter = new Intl.DateTimeFormat('en-GB', {
@@ -459,8 +898,7 @@ function formatDateIstanbul(date) {
     for (const part of parts) p[part.type] = part.value;
     return `${p.hour}:${p.minute}`;
   } catch {
-    const iso = date.toISOString();
-    return iso.slice(11, 16);
+    return date.toISOString().slice(11, 16);
   }
 }
 
@@ -475,7 +913,6 @@ function extractSearchItems(obj, baseUrl, lang) {
 
   function walk(node) {
     if (!node || typeof node !== 'object') return;
-
     if (Array.isArray(node)) {
       for (const item of node) walk(item);
       return;
@@ -512,146 +949,13 @@ function extractSearchItems(obj, baseUrl, lang) {
       }
     }
 
-    for (const k of Object.keys(node)) {
-      walk(node[k]);
-    }
+    for (const k of Object.keys(node)) walk(node[k]);
   }
 
   walk(obj);
-
   results.sort((a, b) => a.name.localeCompare(b.name, 'ar', { sensitivity: 'base' }));
-
   return results;
 }
-
-// ================== المسارات ==================
-
-// 1) الأقسام
-app.get(['/tag', '/tag/:lang'], async (req, res) => {
-  try {
-    const type = req.query.type || 'tv';
-    const lang = extractLang(req);
-    const cacheKey = `tag:${type}:${lang}`;
-    let data = getCache(cacheKey);
-
-    if (!data) {
-      const { liveUrl } = await getSettings();
-      const payload = buildBasePayload({ type }, lang);
-      data = await sendEncryptedPost(`${liveUrl}glt`, payload, lang);
-      setCache(cacheKey, data);
-    }
-
-    const base = getBaseUrl(req);
-    const out = JSON.parse(JSON.stringify(data));
-
-    injectUrlDeep(
-      out,
-      ['id_topic', 'topic', 'id', 'name', 'title'],
-      (id) => `${base}/chan/${lang}?type=${encodeURIComponent(type)}&topic=${encodeURIComponent(id)}`
-    );
-
-    res.json(out);
-  } catch (error) {
-    res.status(500).json({ result: -1, error: 'فشل جلب الأقسام', details: error.message });
-  }
-});
-
-// 2) القنوات
-app.get(['/chan', '/chan/:lang'], async (req, res) => {
-  try {
-    const topic = req.query.topic || 'hot_now';
-    const type = req.query.type || 'tv';
-    const lang = extractLang(req);
-    const cacheKey = `chan:${type}:${topic}:${lang}`;
-    let data = getCache(cacheKey);
-
-    if (!data) {
-      const { liveUrl } = await getSettings();
-      const payload = buildBasePayload({ type, topic }, lang);
-      data = await sendEncryptedPost(`${liveUrl}glbt`, payload, lang);
-      setCache(cacheKey, data);
-    }
-
-    const base = getBaseUrl(req);
-    const out = JSON.parse(JSON.stringify(data));
-
-    injectUrlDeep(
-      out,
-      ['id_live', 'id', 'channel_id'],
-      (id) => `${base}/stream/${lang}?id=${encodeURIComponent(id)}`
-    );
-
-    res.json(out);
-  } catch (error) {
-    res.status(500).json({ result: -1, error: 'فشل جلب القنوات', details: error.message });
-  }
-});
-
-// 3) المباريات
-app.get(['/matches', '/matches/:lang'], async (req, res) => {
-  try {
-    const lang = extractLang(req);
-    const cacheKey = `matches:${lang}`;
-    let data = getCache(cacheKey);
-
-    if (!data) {
-      const { sportUrl } = await getSettings();
-      const payload = buildBasePayload({ lang }, lang);
-      data = await sendEncryptedPost(`${sportUrl}gm`, payload, lang);
-      setCache(cacheKey, data);
-    }
-
-    const base = getBaseUrl(req);
-    const out = JSON.parse(JSON.stringify(data));
-
-    // ✅ إضافة url_d + title_channel
-    injectMatchUrls(out, base, lang);
-
-    // تحويل التوقيت إلى إسطنبول
-    convertTimesToIstanbul(out);
-
-    res.json(out);
-  } catch (error) {
-    res.status(500).json({ result: -1, error: 'فشل جلب المباريات', details: error.message });
-  }
-});
-
-// 5) البحث
-app.get(['/search', '/search/:lang'], async (req, res) => {
-  try {
-    const word = (req.query.q || req.query.word || '').trim();
-    if (!word) {
-      return res.status(400).json({
-        result: -1,
-        error: 'يرجى تمرير كلمة البحث عبر ?q=... أو ?word=...'
-      });
-    }
-
-    const lang = extractLang(req);
-    const { liveUrl } = await getSettings();
-    const payload = buildBasePayload({ word }, lang);
-
-    const data = await sendEncryptedPost(`${liveUrl}sl`, payload, lang);
-
-    const base = getBaseUrl(req);
-
-    const list = extractSearchItems(data, base, lang);
-
-    res.json({
-      result: 0,
-      word,
-      lang,
-      total: list.length,
-      list
-    });
-  } catch (error) {
-    res.status(500).json({
-      result: -1,
-      error: 'فشل البحث',
-      details: error.message
-    });
-  }
-});
 
 // ================== دالة مساعدة لتجميع السيرفرات ==================
 function parseServers(liveInfo, baseUrl, idLive, lang) {
@@ -696,7 +1000,137 @@ function parseServers(liveInfo, baseUrl, idLive, lang) {
   return servers;
 }
 
-// 4) مسار السيرفرات والبث
+// ================== المسارات ==================
+
+// 1) الأقسام — محفوظة في ملفين (tags_ar.json, tags_en.json) وتتحدث يومياً مرة واحدة
+app.get(['/tag', '/tag/:lang'], async (req, res) => {
+  try {
+    const type = (req.query.type || 'tv').toString();
+    const lang = extractLang(req);
+    const data = await fetchAndCacheTags(lang, type);
+
+    const base = getBaseUrl(req);
+    const out = cloneData(data);
+
+    injectUrlDeep(
+      out,
+      ['id_topic', 'topic', 'id', 'name', 'title'],
+      (id) => `${base}/chan/${lang}?type=${encodeURIComponent(type)}&topic=${encodeURIComponent(id)}`
+    );
+
+    res.json(out);
+  } catch (error) {
+    res.status(500).json({ result: -1, error: 'فشل جلب الأقسام', details: error.message });
+  }
+});
+
+// 2) القنوات — محفوظة في ملفين (channels_ar.json, channels_en.json) وتحديث يومي، ما عدا hot_now كاش 20 دقيقة
+app.get(['/chan', '/chan/:lang'], async (req, res) => {
+  try {
+    const topic = (req.query.topic || 'hot_now').toString();
+    const type = (req.query.type || 'tv').toString();
+    const lang = extractLang(req);
+    const data = await fetchAndCacheChannels(lang, type, topic);
+
+    const base = getBaseUrl(req);
+    const out = cloneData(data);
+
+    injectUrlDeep(
+      out,
+      ['id_live', 'id', 'channel_id'],
+      (id) => `${base}/stream/${lang}?id=${encodeURIComponent(id)}`
+    );
+
+    res.json(out);
+  } catch (error) {
+    res.status(500).json({ result: -1, error: 'فشل جلب القنوات', details: error.message });
+  }
+});
+
+// 3) المباريات — كاش 5 دقائق + SingleFlight + جلب اسم القناة الحقيقي من ملفات الكاش
+app.get(['/matches', '/matches/:lang'], async (req, res) => {
+  try {
+    const lang = extractLang(req);
+    const cacheKey = `matches:${lang}`;
+    let data = getMemCache(cacheKey);
+
+    if (!data) {
+      data = await singleFlight(cacheKey, async () => {
+        const recheck = getMemCache(cacheKey);
+        if (recheck) return recheck;
+
+        const { sportUrl } = await getSettings();
+        const payload = buildBasePayload({ lang }, lang);
+        const freshData = await sendEncryptedPost(`${sportUrl}gm`, payload, lang);
+        setMemCache(cacheKey, freshData, CONFIG.MATCHES_TTL);
+        return freshData;
+      });
+    }
+
+    const base = getBaseUrl(req);
+    const out = cloneData(data);
+
+    // إضافة url_d + استبدال title_channel باسم القناة الحقيقي من الملفات المحلية
+    injectMatchUrls(out, base, lang);
+
+    // تحويل التوقيت إلى إسطنبول
+    convertTimesToIstanbul(out);
+
+    res.json(out);
+  } catch (error) {
+    res.status(500).json({ result: -1, error: 'فشل جلب المباريات', details: error.message });
+  }
+});
+
+// 4) البحث — كاش خفيف دقيقة + SingleFlight
+app.get(['/search', '/search/:lang'], async (req, res) => {
+  try {
+    const word = (req.query.q || req.query.word || '').trim();
+    if (!word) {
+      return res.status(400).json({
+        result: -1,
+        error: 'يرجى تمرير كلمة البحث عبر ?q=... أو ?word=...'
+      });
+    }
+
+    const lang = extractLang(req);
+    const cacheKey = `search:${lang}:${word.toLowerCase()}`;
+    let data = getMemCache(cacheKey);
+
+    if (!data) {
+      data = await singleFlight(cacheKey, async () => {
+        const recheck = getMemCache(cacheKey);
+        if (recheck) return recheck;
+
+        const { liveUrl } = await getSettings();
+        const payload = buildBasePayload({ word }, lang);
+        const freshData = await sendEncryptedPost(`${liveUrl}sl`, payload, lang);
+        setMemCache(cacheKey, freshData, CONFIG.SEARCH_TTL);
+        indexChannelNames(freshData, lang);
+        return freshData;
+      });
+    }
+
+    const base = getBaseUrl(req);
+    const list = extractSearchItems(data, base, lang);
+
+    res.json({
+      result: 0,
+      word,
+      lang,
+      total: list.length,
+      list
+    });
+  } catch (error) {
+    res.status(500).json({
+      result: -1,
+      error: 'فشل البحث',
+      details: error.message
+    });
+  }
+});
+
+// 5) مسار السيرفرات والبث — كاش 5 دقائق + SingleFlight
 app.get(['/stream', '/stream/:lang'], async (req, res) => {
   try {
     const rawId = (req.query.id_live || req.query.id || '').trim();
@@ -708,9 +1142,23 @@ app.get(['/stream', '/stream/:lang'], async (req, res) => {
     const [id, serverNumStr] = rawId.split('/');
     const serverIndex = serverNumStr ? parseInt(serverNumStr, 10) : null;
 
-    const { liveUrl, redirectUrl } = await getSettings();
+    // جلب معلومات القناة (كاش 5 دقائق + SingleFlight)
+    const infoCacheKey = `stream_info:${lang}:${id}`;
+    let infoData = getMemCache(infoCacheKey);
 
-    const infoData = await sendEncryptedPost(`${liveUrl}glasbi`, buildBasePayload({ id }, lang), lang);
+    if (!infoData) {
+      infoData = await singleFlight(infoCacheKey, async () => {
+        const recheck = getMemCache(infoCacheKey);
+        if (recheck) return recheck;
+
+        const { liveUrl } = await getSettings();
+        const fresh = await sendEncryptedPost(`${liveUrl}glasbi`, buildBasePayload({ id }, lang), lang);
+        setMemCache(infoCacheKey, fresh, CONFIG.STREAM_TTL);
+        if (fresh?.live) indexChannelNames(fresh.live, lang);
+        return fresh;
+      });
+    }
+
     const liveInfo = infoData?.live;
     if (!liveInfo) return res.json(infoData);
 
@@ -739,80 +1187,93 @@ app.get(['/stream', '/stream/:lang'], async (req, res) => {
       });
     }
 
-    // 1. redirect -> glbr
-    if (selected.agent === 'redirect') {
-      const streamData = await sendEncryptedPost(
-        `${redirectUrl}glbr`,
-        buildBasePayload({ id, url: selected.url, agent: selected.agent }, lang),
-        lang
-      );
-      return res.json(streamData);
-    }
+    // كاش 5 دقائق + SingleFlight لنتيجة رابط البث النهائي
+    const streamCacheKey = `stream_res:${lang}:${idLive}:${serverIndex}`;
+    let streamResult = getMemCache(streamCacheKey);
 
-    // 2. double_redirect -> gp ثم glbdr
-    if (selected.agent === 'double_redirect') {
-      const parsed = JSON.parse(selected.url);
+    if (!streamResult) {
+      streamResult = await singleFlight(streamCacheKey, async () => {
+        const recheck = getMemCache(streamCacheKey);
+        if (recheck) return recheck;
 
-      const gpPayload = {
-        url: parsed.url,
-        headers: typeof parsed.headers === 'string'
-          ? parsed.headers
-          : JSON.stringify(parsed.headers || {}),
-        source: 'double_redirect'
-      };
-      if (parsed.iframe) {
-        gpPayload.iframe = parsed.iframe;
-      }
+        const { redirectUrl } = await getSettings();
+        let resolved;
 
-      const gpData = await sendEncryptedPost(
-        `${redirectUrl}gp`,
-        buildBasePayload(gpPayload, lang),
-        lang
-      );
+        // 1. redirect -> glbr
+        if (selected.agent === 'redirect') {
+          resolved = await sendEncryptedPost(
+            `${redirectUrl}glbr`,
+            buildBasePayload({ id, url: selected.url, agent: selected.agent }, lang),
+            lang
+          );
+        }
+        // 2. double_redirect -> gp ثم glbdr
+        else if (selected.agent === 'double_redirect') {
+          const parsed = JSON.parse(selected.url);
+          const gpPayload = {
+            url: parsed.url,
+            headers: typeof parsed.headers === 'string'
+              ? parsed.headers
+              : JSON.stringify(parsed.headers || {}),
+            source: 'double_redirect'
+          };
+          if (parsed.iframe) gpPayload.iframe = parsed.iframe;
 
-      const proxyUrl = gpData?.data;
-      if (!proxyUrl || typeof proxyUrl !== 'string') {
-        return res.json(gpData);
-      }
+          const gpData = await sendEncryptedPost(
+            `${redirectUrl}gp`,
+            buildBasePayload(gpPayload, lang),
+            lang
+          );
 
-      const currentId = getOrCreateIdentity();
-      const currentHeaders = buildHeaders(currentId.chromeVersion, lang);
+          const proxyUrl = gpData?.data;
+          if (!proxyUrl || typeof proxyUrl !== 'string') {
+            return gpData;
+          }
 
-      const rawRes = await axios.get(proxyUrl, {
-        headers: {
-          'User-Agent': currentHeaders['User-Agent'],
-          'Origin': currentHeaders['Origin'],
-          'Referer': currentHeaders['Referer']
-        },
-        responseType: 'text',
-        timeout: 15000
+          const currentId = getOrCreateIdentity();
+          const currentHeaders = buildHeaders(currentId.chromeVersion, lang);
+
+          const rawRes = await axios.get(proxyUrl, {
+            headers: {
+              'User-Agent': currentHeaders['User-Agent'],
+              'Origin': currentHeaders['Origin'],
+              'Referer': currentHeaders['Referer']
+            },
+            responseType: 'text',
+            timeout: 15000
+          });
+
+          const rawData = typeof rawRes.data === 'string'
+            ? rawRes.data.trim()
+            : JSON.stringify(rawRes.data);
+
+          resolved = await sendEncryptedPost(
+            `${redirectUrl}glbdr`,
+            buildBasePayload({
+              id,
+              url: selected.url,
+              agent: 'double_redirect',
+              raw_data: rawData
+            }, lang),
+            lang
+          );
+        }
+        // 3. أي نوع آخر
+        else {
+          resolved = {
+            result: 0,
+            server: selected.server,
+            agent: selected.agent,
+            data: selected.url
+          };
+        }
+
+        setMemCache(streamCacheKey, resolved, CONFIG.STREAM_TTL);
+        return resolved;
       });
-
-      const rawData = typeof rawRes.data === 'string'
-        ? rawRes.data.trim()
-        : JSON.stringify(rawRes.data);
-
-      const streamData = await sendEncryptedPost(
-        `${redirectUrl}glbdr`,
-        buildBasePayload({
-          id,
-          url: selected.url,
-          agent: 'double_redirect',
-          raw_data: rawData
-        }, lang),
-        lang
-      );
-
-      return res.json(streamData);
     }
 
-    // 3. أي نوع آخر
-    return res.json({
-      result: 0,
-      server: selected.server,
-      agent: selected.agent,
-      data: selected.url
-    });
+    return res.json(streamResult);
   } catch (error) {
     res.status(500).json({ result: -1, error: error.message });
   }
