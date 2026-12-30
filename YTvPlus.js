@@ -6,7 +6,7 @@ const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.TEST_PORT || 3001;
-const UPSTREAM_BASE = (process.env.UPSTREAM_BASE || "https://uus-0zs6.onrender.com/ytvplus-plus").replace(/\/+$/, "");
+const UPSTREAM_BASE = (process.env.UPSTREAM_BASE || "https://proj-k1gr.onrender.com/ytvplus-plus").replace(/\/+$/, "");
 
 // إعدادات المجلدات والأوقات
 const CACHE_DIR = path.join(__dirname, "cache");
