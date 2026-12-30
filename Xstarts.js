@@ -24,11 +24,10 @@ app.use(Admin.trackerMiddleware); // تسجيل الإحصائيات والتح�
 const Sadeem = require("./Sadeem.js");
 const FloraTv = require("./FloraTv.js");
 const YTvPlus = require("./YTvPlus.js");
-const YTvPlusNew = require("./YTvPlus+.js");
-const YTvMovie = require("./YTv_movie.js"); // <--- الملف الجديد
 const YouTube = require("./YouTube.js");
 const WebApi = require("./web_api.js");
 const ArelimApi = require("./server.js"); // <--- ملف بوابة ARELim
+const DramaLive = require("./dramalive_web.js"); // <--- ملف DramaLive
 
 // ==========================================
 // 2. ربط الملفات بمسارات محددة (Routing)
@@ -37,13 +36,14 @@ app.use("/admin", Admin.router); // <--- مسار لوحة تحكم الأدمن
 app.use("/sadeem", Sadeem);
 app.use("/floratv", FloraTv);
 app.use("/ytvplus", YTvPlus);
-app.use("/ytvplus-plus", YTvPlusNew);
-app.use("/ytv-movie", YTvMovie); // <--- مسار الملف الجديد
 app.use("/youtube", YouTube);
 app.use("/web", WebApi);
 
 // مسار بوابة ARELim سيكون مسبوقاً بـ /arelim
 app.use("/arelim", ArelimApi);
+
+// مسار DramaLive سيكون مسبوقاً بـ /dramalive
+app.use("/dramalive", DramaLive);
 
 // ==========================================
 // 3. مسار رئيسي لفحص حالة السيرفر
