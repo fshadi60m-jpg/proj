@@ -273,6 +273,38 @@ function injectUrlDeep(obj, idFields, urlBuilder) {
   }
 }
 
+// ================== دالة مخصصة لمسار /matches ==================
+// تفضّل channel_id / channel / id_live أولاً، ثم id كـ fallback
+// لأن id في المباريات قد يكون match_id وليس channel_id
+function injectMatchUrls(obj, baseUrl, lang) {
+  if (!obj || typeof obj !== 'object') return;
+
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      if (item && typeof item === 'object') {
+        // الأولوية: channel_id → channel → id_live → id (fallback)
+        const idFields = ['channel_id', 'channel', 'id_live', 'id'];
+        let id = null;
+        for (const f of idFields) {
+          if (item[f] !== undefined && item[f] !== null && String(item[f]).trim() !== '') {
+            id = item[f]; break;
+          }
+        }
+        if (id) {
+          try {
+            item.url_d = `${baseUrl}/stream/${lang}?id=${encodeURIComponent(id)}`;
+          } catch {}
+        }
+        injectMatchUrls(item, baseUrl, lang);
+      }
+    }
+  } else {
+    for (const key of Object.keys(obj)) {
+      injectMatchUrls(obj[key], baseUrl, lang);
+    }
+  }
+}
+
 // ================== استخراج اللغة ==================
 function extractLang(req) {
   const fromParam = req.params?.lang;
@@ -400,8 +432,7 @@ function formatDateIstanbul(date) {
     for (const part of parts) p[part.type] = part.value;
     return `${p.hour}:${p.minute}`;
   } catch {
-    // fallback: استخرج الوقت من ISO
-    const iso = date.toISOString(); // YYYY-MM-DDTHH:MM:SS.sssZ
+    const iso = date.toISOString();
     return iso.slice(11, 16);
   }
 }
@@ -546,11 +577,8 @@ app.get(['/matches', '/matches/:lang'], async (req, res) => {
     const base = getBaseUrl(req);
     const out = JSON.parse(JSON.stringify(data));
 
-    injectUrlDeep(
-      out,
-      ['id_live', 'id', 'match_id', 'channel_id'],
-      (id) => `${base}/stream/${lang}?id=${encodeURIComponent(id)}`
-    );
+    // ✅ استخدام الدالة المخصصة: تفضّل channel_id → channel → id_live → id
+    injectMatchUrls(out, base, lang);
 
     // تحويل التوقيت إلى إسطنبول (الوقت فقط)
     convertTimesToIstanbul(out);
