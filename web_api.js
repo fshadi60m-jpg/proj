@@ -43,18 +43,11 @@ const axiosInstance = axios.create({
     validateStatus: (status) => status >= 200 && status < 400
 });
 
-// رابط الإعدادات الجديد (يحتوي على قائمة servers)
-const REMOTE_CONFIG_URL = 'https://raw.githubusercontent.com/ftvww-arch/home/refs/heads/main/sus.json';
-const FALLBACK_SERVERS = ['https://pc.ytvplus.buzz', 'https://proj-k1gr.onrender.com'];
-const DEFAULT_BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
 // نفس كاش الكود الأصلي مع useClones: false لسرعة أعلى وتوفير الرام
-const configCache = new NodeCache({ stdTTL: 300, checkperiod: 60, useClones: false, maxKeys: 5 });
 const matchesCache = new NodeCache({ stdTTL: 60, checkperiod: 30, useClones: false, maxKeys: 20 });
-const serverCache = new NodeCache({ stdTTL: 600, checkperiod: 120, useClones: false, maxKeys: 2000 });
+const serverCache = new NodeCache({ stdTTL: 3600, checkperiod: 120, useClones: false, maxKeys: 1000 });
 const tokenCache = new NodeCache({ stdTTL: 14400, checkperiod: 600, useClones: false, maxKeys: 50000 });
 const m3u8Cache = new NodeCache({ stdTTL: 3, checkperiod: 5, useClones: false, maxKeys: 800 });
-const activeServerResolutions = new Map();
 
 // منع تكرار الطلبات المتزامنة (Request Coalescing)
 const activeM3u8Requests = new Map();
@@ -199,9 +192,7 @@ function sanitizeHeaders(rawHeaders, targetUrl, keepOriginalHost = false) {
             const lower = key.toLowerCase();
             if (lower === 'host') {
                 originalHost = String(value);
-                if (keepOriginalHost) {
-                    cleaned['Host'] = String(value);
-                }
+                cleaned['Host'] = String(value);
                 continue;
             }
             if (lower === 'connection' || lower === 'transfer-encoding' || lower === 'content-length') {
@@ -211,10 +202,9 @@ function sanitizeHeaders(rawHeaders, targetUrl, keepOriginalHost = false) {
         }
     }
 
-    const uaKey = Object.keys(cleaned).find(k => k.toLowerCase() === 'user-agent');
-    if (!uaKey || !cleaned[uaKey] || /^mozilla$/i.test(String(cleaned[uaKey]).trim())) {
-        if (uaKey && uaKey !== 'User-Agent') delete cleaned[uaKey];
-        cleaned['User-Agent'] = DEFAULT_BROWSER_UA;
+    const hasUA = Object.keys(cleaned).some(k => k.toLowerCase() === 'user-agent');
+    if (!hasUA) {
+        cleaned['User-Agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     }
 
     if (targetUrl && isHttpUrl(targetUrl)) {
@@ -225,7 +215,6 @@ function sanitizeHeaders(rawHeaders, targetUrl, keepOriginalHost = false) {
             if (!hasRef) {
                 cleaned['Referer'] = origin + '/';
             }
-            // لا نضيف Origin تلقائياً إلا إذا أرسله المصدر لتجنب رفض بعض الـ CDNs (403)
         } catch {}
     }
 
@@ -310,131 +299,13 @@ function safeDecodeURIComponent(str) {
     }
 }
 
-function parseJsonMaybe(val) {
-    if (val && typeof val === 'object') return val;
-    if (typeof val !== 'string') return null;
-    const clean = val.replace(/^\uFEFF/, '').trim();
-    if (!clean || (!clean.startsWith('{') && !clean.startsWith('['))) return null;
+async function fetchWithFallback(path) {
     try {
-        return JSON.parse(clean);
-    } catch {
-        return null;
+        return await axiosInstance.get(`https://pc.ytvplus.buzz${path}`, { timeout: 8000 });
+    } catch (error) {
+        console.log(`Primary API failed for ${path}, trying fallback...`);
+        return await axiosInstance.get(`https://mob.ytvplus.buzz${path}`, { timeout: 8000 });
     }
-}
-
-function normalizeOrigin(urlStr) {
-    if (!urlStr || typeof urlStr !== 'string') return '';
-    try {
-        const parsed = new URL(urlStr.trim());
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-        return `${parsed.protocol}//${parsed.host}`;
-    } catch {
-        return '';
-    }
-}
-
-async function getConfiguredServers() {
-    const cached = configCache.get('servers');
-    if (cached && cached.length > 0) return cached;
-
-    try {
-        const res = await axiosInstance.get(REMOTE_CONFIG_URL, { timeout: 6000 });
-        const parsedData = parseJsonMaybe(res.data) ?? res.data;
-        const root = Array.isArray(parsedData) ? parsedData[0] : parsedData;
-        const rawList = (root && Array.isArray(root.servers)) ? root.servers : [];
-        const unique = [...new Set(rawList.map(normalizeOrigin).filter(Boolean))];
-        if (unique.length > 0) {
-            configCache.set('servers', unique);
-            return unique;
-        }
-    } catch (err) {
-        console.warn('[Config] Failed to load remote sus.json, using fallback:', err.message);
-    }
-    return FALLBACK_SERVERS;
-}
-
-function rewriteUrlOrigin(rawUrl, newOrigin) {
-    try {
-        const parsed = new URL(rawUrl);
-        return `${newOrigin}${parsed.pathname}${parsed.search}`;
-    } catch {
-        return `${newOrigin}${rawUrl.startsWith('/') ? rawUrl : '/' + rawUrl}`;
-    }
-}
-
-async function fetchWithFallback(pathOrUrl, timeout = 7000) {
-    const servers = await getConfiguredServers();
-    const candidates = [];
-
-    if (isHttpUrl(pathOrUrl)) {
-        candidates.push(pathOrUrl.trim());
-        for (const base of servers) {
-            const rewritten = rewriteUrlOrigin(pathOrUrl.trim(), base);
-            if (!candidates.includes(rewritten)) candidates.push(rewritten);
-        }
-    } else {
-        const cleanPath = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`;
-        for (const base of servers) {
-            const full = `${base}${cleanPath}`;
-            if (!candidates.includes(full)) candidates.push(full);
-        }
-    }
-
-    let lastError = null;
-    for (const url of candidates) {
-        try {
-            return await axiosInstance.get(url, { timeout });
-        } catch (err) {
-            lastError = err;
-        }
-    }
-    throw lastError || new Error(`All configured servers failed for ${pathOrUrl}`);
-}
-
-function normalizeMatch(match) {
-    if (!match || typeof match !== 'object') return null;
-    const id_live = String(match.channel || match.id_live || '').trim();
-    if (!id_live) return null;
-
-    const team1 = match.firstTeam || match.team1 || '';
-    const team2 = match.secondtTeam || match.secondTeam || match.team2 || '';
-    const title = match.title || match.name || (team1 && team2 ? `${team1} x ${team2}` : 'بث مباشر');
-
-    const s1 = match.firstTeamScore;
-    const s2 = match.secondTeamScore;
-    let score = match.score || '';
-    if (!score && s1 !== undefined && s2 !== undefined && (String(s1) !== '-' || String(s2) !== '-')) {
-        score = `${s1} - ${s2}`;
-    }
-
-    return {
-        id_live,
-        title,
-        team1,
-        team2,
-        team1_logo: match.firstTeamImage || match.team1_logo || '',
-        team2_logo: match.secondtTeamImage || match.secondTeamImage || match.team2_logo || '',
-        league: match.topic || match.league || '',
-        channel: match.title_channel || match.channel || '',
-        time: match.date || match.time || '',
-        score,
-        status: match.status || '',
-        url_d: match.url_d || ''
-    };
-}
-
-async function fetchNormalizedMatches() {
-    let matches = matchesCache.get('raw_matches');
-    if (matches) return matches;
-
-    const response = await fetchWithFallback('/dramalive/matches', 8000);
-    const body = parseJsonMaybe(response && response.data) ?? (response && response.data);
-    const rawList = Array.isArray(body)
-        ? body
-        : (body && Array.isArray(body.data) ? body.data : []);
-    matches = rawList.map(normalizeMatch).filter(Boolean);
-    matchesCache.set('raw_matches', matches);
-    return matches;
 }
 
 // === نظام جلب ذكي مطابق لسلوك التطبيق: يجرّب مع Host الأصلي إذا فشل الطلب أو رجع رد غير صالح ===
@@ -509,21 +380,26 @@ const verifyStreamAccess = (req, res, next) => {
 // ==========================================
 router.get('/', async (req, res) => {
     try {
-        const rawMatches = await fetchNormalizedMatches();
+        let rawMatches = matchesCache.get('raw_matches');
+        if (!rawMatches) {
+            const response = await fetchWithFallback('/ytvplus/mach');
+            rawMatches = Array.isArray(response.data) ? response.data : [];
+            matchesCache.set('raw_matches', rawMatches);
+        }
 
         const matches = rawMatches.map((match) => {
             const encodedId = encodeId(match.id_live);
             return {
-                title: match.title,
-                team1: match.team1,
-                team2: match.team2,
-                team1_logo: match.team1_logo,
-                team2_logo: match.team2_logo,
-                league: match.league,
-                channel: match.channel,
-                time: match.time,
-                score: match.score,
-                status: match.status,
+                title: match.title || match.name || '',
+                team1: match.team1 || '',
+                team2: match.team2 || '',
+                team1_logo: match.team1_logo || '',
+                team2_logo: match.team2_logo || '',
+                league: match.league || '',
+                channel: match.channel || '',
+                time: match.time || '',
+                score: match.score || '',
+                status: match.status || '',
                 player_url: `${req.protocol}://${req.get('host')}${req.baseUrl}/m?v=${encodedId}`
             };
         });
@@ -1564,118 +1440,61 @@ router.post('/heartbeat', (req, res) => {
     return res.json({ status: 'ok' });
 });
 
-function resolveAgentString(rawAgent, fallback = DEFAULT_BROWSER_UA) {
-    if (!rawAgent || typeof rawAgent !== 'string') return fallback;
-    const trimmed = rawAgent.trim();
-    const lower = trimmed.toLowerCase();
-    if (!trimmed || ['advanced', 'shai', 'web-player', 'redirect', 'double_redirect', 'all_streams_redirect'].includes(lower)) {
-        return fallback;
-    }
-    if (lower === 'mozilla') return DEFAULT_BROWSER_UA;
-    return trimmed;
-}
-
-function detectStreamFormat(urlStr, mediatype = '') {
-    const mt = String(mediatype || '').toLowerCase();
-    const lower = String(urlStr || '').toLowerCase();
-    const pathOnly = lower.split('#')[0].split('?')[0];
-
-    if (mt === 'mp4' || mt === 'direct' || /\.(mp4|webm|mkv|mov)$/.test(pathOnly)) {
-        return 'direct';
-    }
-    if (mt === 'hls' || pathOnly.endsWith('.m3u8') || pathOnly.endsWith('.m3u') || pathOnly.includes('.m3u8') || pathOnly.includes('/hls/') || lower.includes('x=/hls') || pathOnly.includes('chunklist')) {
-        return 'hls';
-    }
-    if (mt === 'dash' || pathOnly.endsWith('.mpd') || pathOnly.includes('.mpd') || pathOnly.includes('/dash/') || pathOnly.includes('.isml')) {
-        return 'dash';
-    }
-    return 'hls';
-}
-
-function parseServerEntry(srv, index, fallbackName = null) {
+function parseServerEntry(srv, index) {
     let realUrl = '';
     let customHeaders = {};
     let swapMap = null;
-    let userAgent = DEFAULT_BROWSER_UA;
+    let userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     let acceptSSL = false;
     let originalHost = null;
     let mediatype = '';
-    const streamUrl = (srv && (srv.url_d || srv.stream_url || (srv.data && srv.data.url_d))) || '';
+    let format = 'unknown';
 
-    const dataObj = (srv && srv.data && typeof srv.data === 'object' && !Array.isArray(srv.data)) ? srv.data : null;
-    const dataStr = (srv && typeof srv.data === 'string') ? srv.data.trim() : '';
+    const rawUrlField = (srv && srv.data && typeof srv.data.url === 'string') ? srv.data.url.trim() : '';
 
-    if (srv && srv.headers && typeof srv.headers === 'object') customHeaders = { ...customHeaders, ...srv.headers };
-    if (dataObj && dataObj.headers && typeof dataObj.headers === 'object') customHeaders = { ...customHeaders, ...dataObj.headers };
-    if (srv && srv.swap && typeof srv.swap === 'object') swapMap = { ...(swapMap || {}), ...srv.swap };
-    if (dataObj && dataObj.swap && typeof dataObj.swap === 'object') swapMap = { ...(swapMap || {}), ...dataObj.swap };
-    if (srv && (String(srv.acceptSSL) === '1' || srv.acceptSSL === true)) acceptSSL = true;
-    if (dataObj && (String(dataObj.acceptSSL) === '1' || dataObj.acceptSSL === true)) acceptSSL = true;
-
-    if (srv && srv.agent) userAgent = resolveAgentString(srv.agent, userAgent);
-    if (dataObj && dataObj.agent) userAgent = resolveAgentString(dataObj.agent, userAgent);
-    if (srv && srv.mediatype) mediatype = String(srv.mediatype).toLowerCase();
-    if (dataObj && dataObj.mediatype) mediatype = String(dataObj.mediatype).toLowerCase();
-
-    // Extract raw URL field from all supported shapes
-    let candidate = '';
-    if (dataObj && typeof dataObj.url === 'string' && dataObj.url.trim()) {
-        candidate = dataObj.url.trim();
-    } else if (dataStr) {
-        candidate = dataStr;
-    } else if (srv && typeof srv.url === 'string' && srv.url.trim()) {
-        candidate = srv.url.trim();
-    }
-
-    // Unwrap nested JSON string up to 3 levels (e.g. data.url = '{"url": "...", "headers": {...}, "swap": {...}}')
-    for (let depth = 0; depth < 3 && candidate.startsWith('{') && candidate.endsWith('}'); depth++) {
-        try {
-            const nested = JSON.parse(candidate);
-            if (nested.agent) userAgent = resolveAgentString(nested.agent, userAgent);
-            if (nested.mediatype || nested.stream_type) mediatype = String(nested.mediatype || nested.stream_type).toLowerCase();
-            if (String(nested.acceptSSL) === '1' || nested.acceptSSL === true) acceptSSL = true;
-            if (nested.swap && typeof nested.swap === 'object') swapMap = { ...(swapMap || {}), ...nested.swap };
-            if (nested.headers && typeof nested.headers === 'object') customHeaders = { ...customHeaders, ...nested.headers };
-            const nextUrl = typeof nested.url === 'string' ? nested.url.trim() : '';
-            if (nextUrl.startsWith('{') && nextUrl.endsWith('}')) {
-                candidate = nextUrl;
-                continue;
+    try {
+        if (rawUrlField.startsWith('{') && rawUrlField.endsWith('}')) {
+            const nestedObj = JSON.parse(rawUrlField);
+            realUrl = (nestedObj.url || '').trim();
+            if (nestedObj.agent) userAgent = nestedObj.agent;
+            if (nestedObj.mediatype) mediatype = String(nestedObj.mediatype).toLowerCase();
+            if (String(nestedObj.acceptSSL) === '1' || nestedObj.acceptSSL === true) acceptSSL = true;
+            if (nestedObj.swap && typeof nestedObj.swap === 'object') swapMap = { ...nestedObj.swap };
+            if (nestedObj.headers && typeof nestedObj.headers === 'object') customHeaders = { ...nestedObj.headers };
+        } else {
+            realUrl = rawUrlField;
+            if (srv && srv.data && srv.data.agent && srv.data.agent !== 'advanced' && srv.data.agent !== 'shai') {
+                userAgent = srv.data.agent;
             }
-            realUrl = nextUrl;
-            break;
-        } catch {
-            realUrl = candidate;
-            break;
         }
-    }
-    if (!realUrl && candidate && !candidate.startsWith('{')) {
-        realUrl = candidate;
-    }
 
-    // Normalize dummy urls like "http://.LS.V2..." when url_d is present
-    if (streamUrl && (!isHttpUrl(realUrl) || realUrl.includes('.LS.V2'))) {
-        realUrl = '';
+        const hasUA = Object.keys(customHeaders).some(k => k.toLowerCase() === 'user-agent');
+        if (!hasUA) customHeaders['User-Agent'] = userAgent;
+
+        const sanitized = sanitizeHeaders(customHeaders, realUrl, false);
+        originalHost = sanitized.originalHost;
+        customHeaders = sanitized.headers;
+    } catch {
+        realUrl = rawUrlField;
     }
-
-    const hasUA = Object.keys(customHeaders).some(k => k.toLowerCase() === 'user-agent');
-    if (!hasUA) customHeaders['User-Agent'] = userAgent;
-
-    const sanitized = sanitizeHeaders(customHeaders, realUrl, false);
-    originalHost = sanitized.originalHost;
-    customHeaders = sanitized.headers;
 
     const validHttp = isHttpUrl(realUrl);
-    const format = validHttp ? detectStreamFormat(realUrl, mediatype) : 'hls';
-    const isDirectVideo = validHttp && format === 'direct';
-
-    const srvNum = (srv && srv.server !== undefined && srv.server !== null) ? String(srv.server).trim() : '';
-    const defaultName = fallbackName || (srvNum ? `سيرفر ${srvNum}` : `سيرفر ${index + 1}`);
-    const name = (srv && (srv.name || srv.server_name || srv.quality || (dataObj && dataObj.name))) || defaultName;
+    const isDirectVideo = validHttp && (
+        /\.(mp4|webm|mkv|mov)(\?|$)/i.test(realUrl) ||
+        mediatype === 'mp4' ||
+        mediatype === 'direct'
+    );
+    const lowerUrl = realUrl.toLowerCase();
+    if (mediatype === 'dash' || lowerUrl.includes('.mpd') || lowerUrl.includes('/manifest')) {
+        format = 'dash';
+    } else if (mediatype === 'hls' || lowerUrl.includes('.m3u8') || lowerUrl.includes('.m3u') || lowerUrl.includes('/hls') || lowerUrl.includes('chunklist')) {
+        format = 'hls';
+    } else if (isDirectVideo) {
+        format = 'direct';
+    }
 
     return {
         realUrl,
-        streamUrl,
-        resolved: validHttp,
         customHeaders,
         originalHost,
         swapMap,
@@ -1684,44 +1503,8 @@ function parseServerEntry(srv, index, fallbackName = null) {
         format,
         validHttp,
         isDirectVideo,
-        name
+        name: (srv && (srv.name || (srv.data && srv.data.name))) || `سيرفر ${index + 1}`
     };
-}
-
-async function resolveStreamServerIfNeeded(id, s) {
-    const cacheKey = `srv_${id}_${s}`;
-    const existing = serverCache.get(cacheKey);
-    if (!existing) return null;
-    if (existing.resolved && existing.validHttp) return existing;
-    if (!existing.streamUrl) return existing;
-
-    if (activeServerResolutions.has(cacheKey)) {
-        return await activeServerResolutions.get(cacheKey);
-    }
-
-    const promise = (async () => {
-        try {
-            const res = await fetchWithFallback(existing.streamUrl, 6000);
-            const dataPayload = parseJsonMaybe(res.data) ?? res.data;
-            const parsed = parseServerEntry(dataPayload, Number(s), existing.name);
-            parsed.streamUrl = existing.streamUrl;
-            parsed.name = existing.name;
-            if (parsed.validHttp) {
-                serverCache.set(cacheKey, parsed, 600);
-                return parsed;
-            }
-            console.warn(`[Resolve][${id}:${s}] No valid stream URL from ${existing.streamUrl}`);
-            return existing;
-        } catch (err) {
-            console.warn(`[Resolve][${id}:${s}] Failed ${existing.streamUrl}: ${err.message}`);
-            return existing;
-        } finally {
-            activeServerResolutions.delete(cacheKey);
-        }
-    })();
-
-    activeServerResolutions.set(cacheKey, promise);
-    return await promise;
 }
 
 router.get('/m', async (req, res) => {
@@ -1782,60 +1565,35 @@ body{font-family:'Cairo',system-ui,-apple-system,sans-serif;color:#f4f4f5;backgr
 
         const id_live = decodeId(encodedId);
 
-        const matches = await fetchNormalizedMatches();
+        let matches = matchesCache.get('raw_matches');
+        if (!matches) {
+            const matchRes = await fetchWithFallback('/ytvplus/mach');
+            matches = Array.isArray(matchRes.data) ? matchRes.data : [];
+            matchesCache.set('raw_matches', matches);
+        }
 
         const matchInfo = matches.find(m => m.id_live === id_live) || {};
-        let displayTitle = matchInfo.title || 'بث مباشر';
+        let displayTitle = matchInfo.title || matchInfo.name || 'بث مباشر';
         if (matchInfo.team1 && matchInfo.team2 && displayTitle === 'بث مباشر') {
             displayTitle = `${matchInfo.team1} x ${matchInfo.team2}`;
         }
 
         let parsedServers = serverCache.get(`servers_${id_live}`);
         if (!parsedServers) {
-            const streamListTarget = matchInfo.url_d || `/dramalive/stream/en?id=${encodeURIComponent(id_live)}`;
-            const serversRes = await fetchWithFallback(streamListTarget, 7000);
-            const body = parseJsonMaybe(serversRes && serversRes.data) ?? (serversRes && serversRes.data);
-            const rawList = Array.isArray(body)
-                ? body
-                : (body && Array.isArray(body.servers) ? body.servers : []);
+            const serversRes = await fetchWithFallback(`/ytvplus/stream?id_live=${id_live}`);
+            const rawList = Array.isArray(serversRes.data) ? serversRes.data : [];
 
-            if (body && body.name && (!displayTitle || displayTitle === 'بث مباشر')) {
-                displayTitle = body.name;
-            }
-
-            // First create stubs for all servers
-            const stubs = rawList.map((srv, index) => {
-                const stub = parseServerEntry(srv, index);
-                serverCache.set(`srv_${id_live}_${index}`, stub, 600);
-                return { index, stub };
-            });
-
-            // Resolve all server url_d endpoints in parallel for fast instant switching
-            await Promise.allSettled(
-                stubs.map(({ index, stub }) => (!stub.resolved && stub.streamUrl)
-                    ? resolveStreamServerIfNeeded(id_live, index)
-                    : Promise.resolve(stub))
-            );
-
-            parsedServers = stubs.map(({ index }) => {
-                const cfg = serverCache.get(`srv_${id_live}_${index}`) || {};
+            parsedServers = rawList.map((srv, index) => {
+                const serverConfig = parseServerEntry(srv, index);
+                serverCache.set(`srv_${id_live}_${index}`, serverConfig);
                 return {
                     index,
-                    name: cfg.name || `سيرفر ${index + 1}`,
-                    isDirectVideo: !!cfg.isDirectVideo,
-                    format: cfg.format || 'hls'
+                    name: serverConfig.name,
+                    isDirectVideo: serverConfig.isDirectVideo,
+                    format: serverConfig.format
                 };
             });
-            if (parsedServers.length > 0) {
-                const resolvedCount = parsedServers.filter(p => {
-                    const c = serverCache.get(`srv_${id_live}_${p.index}`);
-                    return c && c.validHttp;
-                }).length;
-                console.log(`[Servers][${id_live}] total=${parsedServers.length}, resolved=${resolvedCount}`);
-                if (resolvedCount > 0) {
-                    serverCache.set(`servers_${id_live}`, parsedServers, 600);
-                }
-            }
+            serverCache.set(`servers_${id_live}`, parsedServers);
         }
 
         parsedServers = parsedServers
@@ -1896,7 +1654,7 @@ body{font-family:'Cairo',system-ui,-apple-system,sans-serif;color:#f4f4f5;backgr
 // ==========================================
 router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
     const { id, s, tk, url: overrideUrl } = req.query;
-    const srvConfig = await resolveStreamServerIfNeeded(id, s);
+    const srvConfig = serverCache.get(`srv_${id}_${s}`);
 
     if (!srvConfig) return res.status(404).send('Server not found');
 
@@ -2002,8 +1760,7 @@ router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
         recordServerFailure(String(id), Number(s));
         console.warn(`[Playlist][${id}:${s}] Failed ${targetUrl} -> ${status} (${error.code || error.message})`);
         if (!res.headersSent) {
-            const detail = `${status} ${error.code || error.message || ''}`.trim();
-            res.status(502).send(`Playlist Error (${detail})`);
+            res.status(502).send('Playlist Error');
         }
     }
 });
@@ -2013,7 +1770,7 @@ router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
 // ==========================================
 router.get('/proxy/manifest.mpd', verifyStreamAccess, async (req, res) => {
     const { id, s, tk, url: overrideUrl } = req.query;
-    const srvConfig = await resolveStreamServerIfNeeded(id, s);
+    const srvConfig = serverCache.get(`srv_${id}_${s}`);
     if (!srvConfig) return res.status(404).send('Server not found');
 
     const targetUrl = overrideUrl ? safeDecodeURIComponent(overrideUrl) : srvConfig.realUrl;
@@ -2054,10 +1811,7 @@ router.get('/proxy/manifest.mpd', verifyStreamAccess, async (req, res) => {
         const status = error.response ? error.response.status : 'NO_STATUS';
         console.warn(`[MPD][${id}:${s}] Failed ${targetUrl} -> ${status} (${error.code || error.message})`);
         recordServerFailure(String(id), Number(s));
-        if (!res.headersSent) {
-            const detail = `${status} ${error.code || error.message || ''}`.trim();
-            res.status(502).send(`Manifest Error (${detail})`);
-        }
+        if (!res.headersSent) res.status(502).send('Manifest Error');
     }
 });
 
@@ -2066,7 +1820,7 @@ router.get('/proxy/manifest.mpd', verifyStreamAccess, async (req, res) => {
 // ==========================================
 router.get('/proxy/segment.ts', verifyStreamAccess, async (req, res) => {
     const { id, s, url } = req.query;
-    const srvConfig = await resolveStreamServerIfNeeded(id, s);
+    const srvConfig = serverCache.get(`srv_${id}_${s}`);
 
     if (!srvConfig) return res.status(404).send();
 
