@@ -225,10 +225,7 @@ function sanitizeHeaders(rawHeaders, targetUrl, keepOriginalHost = false) {
             if (!hasRef) {
                 cleaned['Referer'] = origin + '/';
             }
-            const hasOrigin = Object.keys(cleaned).some(k => k.toLowerCase() === 'origin');
-            if (!hasOrigin) {
-                cleaned['Origin'] = origin;
-            }
+            // لا نضيف Origin تلقائياً إلا إذا أرسله المصدر لتجنب رفض بعض الـ CDNs (403)
         } catch {}
     }
 
@@ -2005,7 +2002,8 @@ router.get('/proxy/playlist.m3u8', verifyStreamAccess, async (req, res) => {
         recordServerFailure(String(id), Number(s));
         console.warn(`[Playlist][${id}:${s}] Failed ${targetUrl} -> ${status} (${error.code || error.message})`);
         if (!res.headersSent) {
-            res.status(502).send('Playlist Error');
+            const detail = `${status} ${error.code || error.message || ''}`.trim();
+            res.status(502).send(`Playlist Error (${detail})`);
         }
     }
 });
@@ -2056,7 +2054,10 @@ router.get('/proxy/manifest.mpd', verifyStreamAccess, async (req, res) => {
         const status = error.response ? error.response.status : 'NO_STATUS';
         console.warn(`[MPD][${id}:${s}] Failed ${targetUrl} -> ${status} (${error.code || error.message})`);
         recordServerFailure(String(id), Number(s));
-        if (!res.headersSent) res.status(502).send('Manifest Error');
+        if (!res.headersSent) {
+            const detail = `${status} ${error.code || error.message || ''}`.trim();
+            res.status(502).send(`Manifest Error (${detail})`);
+        }
     }
 });
 
