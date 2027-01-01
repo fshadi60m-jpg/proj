@@ -225,6 +225,10 @@ function sanitizeHeaders(rawHeaders, targetUrl, keepOriginalHost = false) {
             if (!hasRef) {
                 cleaned['Referer'] = origin + '/';
             }
+            const hasOrigin = Object.keys(cleaned).some(k => k.toLowerCase() === 'origin');
+            if (!hasOrigin) {
+                cleaned['Origin'] = origin;
+            }
         } catch {}
     }
 
@@ -309,6 +313,18 @@ function safeDecodeURIComponent(str) {
     }
 }
 
+function parseJsonMaybe(val) {
+    if (val && typeof val === 'object') return val;
+    if (typeof val !== 'string') return null;
+    const clean = val.replace(/^\uFEFF/, '').trim();
+    if (!clean || (!clean.startsWith('{') && !clean.startsWith('['))) return null;
+    try {
+        return JSON.parse(clean);
+    } catch {
+        return null;
+    }
+}
+
 function normalizeOrigin(urlStr) {
     if (!urlStr || typeof urlStr !== 'string') return '';
     try {
@@ -326,7 +342,8 @@ async function getConfiguredServers() {
 
     try {
         const res = await axiosInstance.get(REMOTE_CONFIG_URL, { timeout: 6000 });
-        const root = Array.isArray(res.data) ? res.data[0] : res.data;
+        const parsedData = parseJsonMaybe(res.data) ?? res.data;
+        const root = Array.isArray(parsedData) ? parsedData[0] : parsedData;
         const rawList = (root && Array.isArray(root.servers)) ? root.servers : [];
         const unique = [...new Set(rawList.map(normalizeOrigin).filter(Boolean))];
         if (unique.length > 0) {
@@ -414,7 +431,7 @@ async function fetchNormalizedMatches() {
     if (matches) return matches;
 
     const response = await fetchWithFallback('/dramalive/matches', 8000);
-    const body = response && response.data;
+    const body = parseJsonMaybe(response && response.data) ?? (response && response.data);
     const rawList = Array.isArray(body)
         ? body
         : (body && Array.isArray(body.data) ? body.data : []);
@@ -1688,13 +1705,15 @@ async function resolveStreamServerIfNeeded(id, s) {
     const promise = (async () => {
         try {
             const res = await fetchWithFallback(existing.streamUrl, 6000);
-            const parsed = parseServerEntry(res.data, Number(s), existing.name);
+            const dataPayload = parseJsonMaybe(res.data) ?? res.data;
+            const parsed = parseServerEntry(dataPayload, Number(s), existing.name);
             parsed.streamUrl = existing.streamUrl;
             parsed.name = existing.name;
             if (parsed.validHttp) {
                 serverCache.set(cacheKey, parsed, 600);
                 return parsed;
             }
+            console.warn(`[Resolve][${id}:${s}] No valid stream URL from ${existing.streamUrl}`);
             return existing;
         } catch (err) {
             console.warn(`[Resolve][${id}:${s}] Failed ${existing.streamUrl}: ${err.message}`);
@@ -1778,7 +1797,7 @@ body{font-family:'Cairo',system-ui,-apple-system,sans-serif;color:#f4f4f5;backgr
         if (!parsedServers) {
             const streamListTarget = matchInfo.url_d || `/dramalive/stream/en?id=${encodeURIComponent(id_live)}`;
             const serversRes = await fetchWithFallback(streamListTarget, 7000);
-            const body = serversRes && serversRes.data;
+            const body = parseJsonMaybe(serversRes && serversRes.data) ?? (serversRes && serversRes.data);
             const rawList = Array.isArray(body)
                 ? body
                 : (body && Array.isArray(body.servers) ? body.servers : []);
@@ -1810,7 +1829,16 @@ body{font-family:'Cairo',system-ui,-apple-system,sans-serif;color:#f4f4f5;backgr
                     format: cfg.format || 'hls'
                 };
             });
-            serverCache.set(`servers_${id_live}`, parsedServers, 600);
+            if (parsedServers.length > 0) {
+                const resolvedCount = parsedServers.filter(p => {
+                    const c = serverCache.get(`srv_${id_live}_${p.index}`);
+                    return c && c.validHttp;
+                }).length;
+                console.log(`[Servers][${id_live}] total=${parsedServers.length}, resolved=${resolvedCount}`);
+                if (resolvedCount > 0) {
+                    serverCache.set(`servers_${id_live}`, parsedServers, 600);
+                }
+            }
         }
 
         parsedServers = parsedServers
